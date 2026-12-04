@@ -5,6 +5,13 @@ from n_cmapss.preprocessing.create_windows import WindowRecord
 from sklearn.preprocessing import StandardScaler
 from n_cmapss.preprocessing.config import WINDOW_SIZE
 
+from sklearn.pipeline import Pipeline
+
+from n_cmapss.features.operating_condition_normalization import (
+    transform_to_residuals,
+    fit_reference_model,
+    select_healthy_windows,
+)
 
 import numpy as np
 import torch 
@@ -24,6 +31,7 @@ class DLSequenceConfig:
     random_seed: int = 42
     num_workers: int = 0
     pin_memory: bool = False
+    use_operating_condition_normalization: bool = False
     
     def __post_init__(self) -> None:
         if not 1 <= self.fold_number <= 6:
@@ -36,31 +44,45 @@ class DLSequenceConfig:
 @dataclass(frozen=True)
 class FeatureStandardizer:
     scaler: StandardScaler
-    
+    reference_model: Pipeline | None = None
+
     @classmethod
     def fit(
-        cls, windows: Sequence[WindowRecord],
+        cls,
+        windows: Sequence[WindowRecord],
         read_batch_size: int = 64,
+        reference_model: Pipeline | None = None,
     ) -> "FeatureStandardizer":
         if not windows:
             raise ValueError("Training windows cannot be empty.")
-        
+
         scaler = StandardScaler()
-        
+
         with NCmapssDataLoader() as loader:
             for features, _, _ in loader.iter_batches(
                 windows,
                 batch_size=read_batch_size,
             ):
+                if reference_model is not None:
+                    features = transform_to_residuals(
+                        features,
+                        reference_model,
+                    )
+
                 flattened = features.reshape(-1, 18)
-                
+
                 if not np.isfinite(flattened).all():
                     raise ValueError(
                         "Training features contain NaN or infinite values."
                     )
+
                 scaler.partial_fit(flattened)
-        return cls(scaler=scaler)
-        
+
+        return cls(
+            scaler=scaler,
+            reference_model=reference_model,
+        )
+
     def transform(self, features: np.ndarray) -> np.ndarray:
         if features.ndim not in (2, 3) or features.shape[-1] != 18:
             raise ValueError(
@@ -70,14 +92,21 @@ class FeatureStandardizer:
             raise ValueError(
                 "Features contain NaN or infinite values."
             )
-                
+
+        if self.reference_model is not None:
+            features = transform_to_residuals(
+                features,
+                self.reference_model,
+            )
+
         normalized = self.scaler.transform(
             features.reshape(-1, 18)
         )
+
         return normalized.reshape(features.shape).astype(
             np.float32,
-            copy = False,
-        )
+            copy=False,
+        )   
             
 def prepare_fold(
     config: DLSequenceConfig,
@@ -92,9 +121,21 @@ def prepare_fold(
         windows,
         fold_number=config.fold_number
     )
+    
+    reference_model = None
+    
+    if config.use_operating_condition_normalization:
+        healthy_windows = select_healthy_windows(train_windows)
+        reference_model = fit_reference_model(
+            healthy_windows,
+            degree=2,
+            alpha=1.0,
+        )
+    
     scaler = FeatureStandardizer.fit(
         train_windows,
         read_batch_size=config.batch_size,
+        reference_model=reference_model,
     )
     return train_windows, validation_windows, scaler
 

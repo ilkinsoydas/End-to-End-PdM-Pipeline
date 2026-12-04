@@ -5,14 +5,31 @@ from n_cmapss.models.tcn_model import TCNRegressor
 from n_cmapss.features.dl_sequences import (
     DLSequenceConfig,
     build_dl_loaders,
+    prepare_fold,
+    FeatureStandardizer,
 )
-from n_cmapss.preprocessing.data_loader import load_window_metadata, split_windows_by_fold
+from n_cmapss.preprocessing.data_loader import load_window_metadata, split_windows_by_fold, NCmapssDataLoader
 import math
 import csv
 import time
 from pathlib import Path
 from datetime import datetime
-from n_cmapss.preprocessing.config import WINDOW_SIZE, STRIDE
+from n_cmapss.preprocessing.config import WINDOW_SIZE, STRIDE, DATA_PATH
+import h5py
+import numpy as np
+from sklearn.preprocessing import StandardScaler
+
+from n_cmapss.features.operating_condition_normalization import (
+    select_healthy_windows,
+    transform_to_residuals,
+)
+from n_cmapss.preprocessing.inspect_data import decode_column_names
+
+import joblib
+import sklearn
+
+USE_OPERATING_CONDITION_NORMALIZATION = True
+VALIDATE_ONLY = False
 
 def get_device() -> torch.device:
     if torch.backends.mps.is_available():
@@ -25,8 +42,96 @@ def prepare_data(fold_number: int):
         fold_number=fold_number,
         batch_size=64,
         random_seed=42,
+        use_operating_condition_normalization=(USE_OPERATING_CONDITION_NORMALIZATION),
     )
     return build_dl_loaders(config)
+
+def validate_preprocessing(
+    fold_number: int,
+    standardizer: FeatureStandardizer,
+) -> None:
+    train_windows, validation_windows = split_windows_by_fold(
+        load_window_metadata(),
+        fold_number=fold_number,
+    )
+
+    train_units = {window.unit for window in train_windows}
+    validation_units = {window.unit for window in validation_windows}
+
+    assert len(train_units) == 5
+    assert len(validation_units) == 1
+    assert train_units.isdisjoint(validation_units)
+
+    reference_model = standardizer.reference_model
+
+    assert (reference_model is not None) == (
+        USE_OPERATING_CONDITION_NORMALIZATION
+    )
+
+    assert standardizer.scaler.n_samples_seen_ == (
+        len(train_windows) * WINDOW_SIZE
+    )
+
+    if reference_model is not None:
+        healthy_windows = select_healthy_windows(train_windows)
+        assert healthy_windows
+
+        healthy_sample_count = len(healthy_windows) * WINDOW_SIZE
+        steps = reference_model.named_steps
+
+        assert steps["polynomial_features"].degree == 2
+        assert steps["ridge"].alpha == 1.0
+
+        assert (
+            steps["condition_scaler"].n_samples_seen_
+            == healthy_sample_count
+        )
+        assert (
+            steps["polynomial_scaler"].n_samples_seen_
+            == healthy_sample_count
+        )
+
+    with NCmapssDataLoader() as loader:
+        for window in (train_windows[0], validation_windows[0]):
+            features, _ = loader.load_window(window)
+
+            samples = features
+
+            if reference_model is not None:
+                samples = features.astype(np.float64, copy=True)
+                samples[:, 4:] -= reference_model.predict(
+                    features[:, :4]
+                )
+
+                residuals = transform_to_residuals(
+                    features,
+                    reference_model,
+                )
+
+                np.testing.assert_array_equal(
+                    residuals[:, :4],
+                    features[:, :4],
+                )
+                np.testing.assert_allclose(residuals, samples)
+
+            expected = standardizer.scaler.transform(
+                samples
+            ).astype(np.float32)
+
+            actual = standardizer.transform(features[None, ...])
+
+            assert actual.shape == (1, WINDOW_SIZE, 18)
+            assert actual.dtype == np.float32
+            assert np.isfinite(actual).all()
+
+            np.testing.assert_allclose(
+                actual[0],
+                expected,
+                rtol=1e-5,
+                atol=1e-6,
+            )
+
+    print(f"Fold {fold_number}: preprocessing kontrolleri geçti.")
 
 def train_one_epoch(
     model: nn.Module,
@@ -149,6 +254,7 @@ def train_fold(fold_number: int) -> None:
     train_loader, validation_loader, scaler, feature_names = (
         prepare_data(fold_number=fold_number)
     )
+    validate_preprocessing(fold_number, scaler)
 
     learning_rate = 1e-3
     model_config = {
@@ -176,15 +282,77 @@ def train_fold(fold_number: int) -> None:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_name = f"fold_{fold_number}_{timestamp}"
     
+    experiment_name = (
+        "seed_42_ocn_degree_2_alpha_1"
+        if USE_OPERATING_CONDITION_NORMALIZATION
+        else "lr_0p001"
+    )
+    
+    if VALIDATE_ONLY:
+        experiment_name = f"validation_only_{experiment_name}"
+    
     output_dir = (
         Path(__file__).resolve().parents[1]
         / "outputs"
         / "tcn"
         / f"window_{WINDOW_SIZE}_stride_{STRIDE}"
-        / "lr_0p001"
+        / experiment_name
         / run_name
     )
     output_dir.mkdir(parents=True, exist_ok=False)
+    
+    joblib.dump(
+        {
+            "reference_model": scaler.reference_model,
+            "standard_scaler": scaler.scaler,
+            "feature_names": feature_names,
+            "fold": fold_number,
+            "window_size": WINDOW_SIZE,
+            "stride": STRIDE,
+            "use_operating_condition_normalization": (
+                scaler.reference_model is not None
+            ),
+            "sklearn_version": sklearn.__version__,
+        },
+        output_dir / "preprocessing.joblib",
+    )
+    
+    saved_preprocessing = joblib.load(
+        output_dir / "preprocessing.joblib"
+    )
+
+    assert saved_preprocessing["fold"] == fold_number
+    assert saved_preprocessing["feature_names"] == feature_names
+    assert saved_preprocessing["window_size"] == WINDOW_SIZE
+    assert saved_preprocessing["stride"] == STRIDE
+    assert saved_preprocessing["use_operating_condition_normalization"] == (
+        USE_OPERATING_CONDITION_NORMALIZATION
+    )
+
+    restored_standardizer = FeatureStandardizer(
+        scaler=saved_preprocessing["standard_scaler"],
+        reference_model=saved_preprocessing["reference_model"],
+    )
+
+    _, validation_windows = split_windows_by_fold(
+        load_window_metadata(),
+        fold_number=fold_number,
+    )
+
+    with NCmapssDataLoader() as loader:
+        features, _ = loader.load_window(validation_windows[0])
+
+    np.testing.assert_array_equal(
+        restored_standardizer.transform(features),
+        scaler.transform(features),
+    )
+
+    if VALIDATE_ONLY:
+        print(
+            f"Fold {fold_number}: kaydetme–yükleme kontrolü geçti. "
+            "Eğitim çalıştırılmadı."
+        )
+        return
 
     print("Device:", device)
     print("Prediction window:", len(train_loader.dataset))
@@ -230,6 +398,10 @@ def train_fold(fold_number: int) -> None:
                     "model_config": model_config,
                     "learning_rate": learning_rate,
                     "feature_names": feature_names,
+                    "preprocessing_file": "preprocessing.joblib",
+                    "use_operating_condition_normalization": (
+                        scaler.reference_model is not None
+                    ),
                     "scaler_mean": scaler.scaler.mean_.tolist(),
                     "scaler_scale": scaler.scaler.scale_.tolist(),
                     "fold": fold_number,
