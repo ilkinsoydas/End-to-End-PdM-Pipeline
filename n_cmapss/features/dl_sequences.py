@@ -128,7 +128,7 @@ def prepare_fold(
         healthy_windows = select_healthy_windows(train_windows)
         reference_model = fit_reference_model(
             healthy_windows,
-            degree=2,
+            degree=1,
             alpha=1.0,
         )
     
