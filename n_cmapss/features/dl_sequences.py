@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections.abc import Sequence
 from torch.utils.data import DataLoader, TensorDataset
 from n_cmapss.preprocessing.create_windows import WindowRecord
@@ -16,6 +16,11 @@ from n_cmapss.features.operating_condition_normalization import (
 import numpy as np
 import torch 
 
+from n_cmapss.features.healthy_baseline_normalization import (
+    transform_to_baseline_differences,
+    fit_healthy_baselines
+)
+
 
 from n_cmapss.preprocessing.data_loader import (
     NCmapssDataLoader,
@@ -32,6 +37,8 @@ class DLSequenceConfig:
     num_workers: int = 0
     pin_memory: bool = False
     use_operating_condition_normalization: bool = False
+    use_healthy_baseline_normalization: bool = False
+    initial_flights: int = 3
     
     def __post_init__(self) -> None:
         if not 1 <= self.fold_number <= 6:
@@ -40,11 +47,24 @@ class DLSequenceConfig:
             raise ValueError("Batch size must be positive.")
         if self.num_workers < 0:
             raise ValueError("num_workers cannot be negative.")
+        if self.initial_flights < 1:
+            raise ValueError("initial_flights must be positive.")
+
+        if (
+            self.use_operating_condition_normalization
+            and self.use_healthy_baseline_normalization
+        ):
+            raise ValueError(
+                "Operating condition and healthy baseline normalization "
+                "cannot be enabled together."
+            )
         
 @dataclass(frozen=True)
 class FeatureStandardizer:
     scaler: StandardScaler
     reference_model: Pipeline | None = None
+    healthy_references: dict[int, np.ndarray] = field(default_factory=dict)
+    calibration_end_cycles: dict[int, int] = field(default_factory=dict)
 
     @classmethod
     def fit(
@@ -52,18 +72,32 @@ class FeatureStandardizer:
         windows: Sequence[WindowRecord],
         read_batch_size: int = 64,
         reference_model: Pipeline | None = None,
+        healthy_references: dict[int, np.ndarray] | None = None,
+        calibration_end_cycles: dict[int, int] | None = None,
     ) -> "FeatureStandardizer":
         if not windows:
             raise ValueError("Training windows cannot be empty.")
+        
+        healthy_references = healthy_references or {}
+        calibration_end_cycles = calibration_end_cycles or {}
+
+        assert not (reference_model is not None and healthy_references)
 
         scaler = StandardScaler()
 
         with NCmapssDataLoader() as loader:
-            for features, _, _ in loader.iter_batches(
+            for features, _, records in loader.iter_batches(
                 windows,
                 batch_size=read_batch_size,
             ):
-                if reference_model is not None:
+                if healthy_references:
+                    features = transform_to_baseline_differences(
+                        features,
+                        records,
+                        healthy_references,
+                        calibration_end_cycles,
+                    )
+                elif reference_model is not None:
                     features = transform_to_residuals(
                         features,
                         reference_model,
@@ -81,27 +115,45 @@ class FeatureStandardizer:
         return cls(
             scaler=scaler,
             reference_model=reference_model,
+            healthy_references=healthy_references,
+            calibration_end_cycles=calibration_end_cycles,
         )
 
-    def transform(self, features: np.ndarray) -> np.ndarray:
+    def transform(
+        self,
+        features: np.ndarray,
+        records: Sequence[WindowRecord] | None = None,
+    ) -> np.ndarray:
         if features.ndim not in (2, 3) or features.shape[-1] != 18:
             raise ValueError(
                 "Expected shape (time, 18) or (batch, time, 18)."
             )
+
         if not np.isfinite(features).all():
-            raise ValueError(
-                "Features contain NaN or infinite values."
+            raise ValueError("Features contain NaN or infinite values.")
+
+        if self.healthy_references:
+            if records is None:
+                raise ValueError(
+                    "Window records are required for healthy baseline normalization."
+                )
+
+            assert self.reference_model is None
+
+            features = transform_to_baseline_differences(
+                features,
+                records,
+                self.healthy_references,
+                self.calibration_end_cycles,
             )
 
-        if self.reference_model is not None:
+        elif self.reference_model is not None:
             features = transform_to_residuals(
                 features,
                 self.reference_model,
             )
 
-        normalized = self.scaler.transform(
-            features.reshape(-1, 18)
-        )
+        normalized = self.scaler.transform(features.reshape(-1, 18))
 
         return normalized.reshape(features.shape).astype(
             np.float32,
@@ -123,19 +175,43 @@ def prepare_fold(
     )
     
     reference_model = None
+    healthy_references = {}
+    calibration_end_cycles = {}
     
-    if config.use_operating_condition_normalization:
+    if config.use_healthy_baseline_normalization:
+        for records in (train_windows, validation_windows):
+            references, end_cycles = fit_healthy_baselines(
+                records,
+                initial_flights=config.initial_flights,
+            )
+            healthy_references.update(references)
+            calibration_end_cycles.update(end_cycles)
+
+        train_windows = [
+            window for window in train_windows
+            if window.cycle > calibration_end_cycles[window.unit]
+        ]
+        validation_windows = [
+            window for window in validation_windows
+            if window.cycle > calibration_end_cycles[window.unit]
+        ]
+
+        assert train_windows and validation_windows
+
+    elif config.use_operating_condition_normalization:
         healthy_windows = select_healthy_windows(train_windows)
         reference_model = fit_reference_model(
             healthy_windows,
             degree=2,
-            alpha=10.0,
+            alpha=100.0,
         )
     
     scaler = FeatureStandardizer.fit(
         train_windows,
         read_batch_size=config.batch_size,
         reference_model=reference_model,
+        healthy_references=healthy_references,
+        calibration_end_cycles=calibration_end_cycles,
     )
     return train_windows, validation_windows, scaler
 
@@ -162,7 +238,7 @@ def load_normalized_sequences(
         ):
             batch_end = offset + len(records)
             
-            sequences[offset:batch_end] = scaler.transform(features)
+            sequences[offset:batch_end] = scaler.transform(features, records)
             targets[offset:batch_end] = batch_targets
             
             offset = batch_end

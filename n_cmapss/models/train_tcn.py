@@ -28,8 +28,11 @@ from n_cmapss.preprocessing.inspect_data import decode_column_names
 import joblib
 import sklearn
 
-USE_OPERATING_CONDITION_NORMALIZATION = True
+USE_OPERATING_CONDITION_NORMALIZATION = False
+USE_HEALTHY_BASELINE_NORMALIZATION = True
+INITIAL_FLIGHTS = 3
 VALIDATE_ONLY = False
+
 
 def get_device() -> torch.device:
     if torch.cuda.is_available():
@@ -44,6 +47,10 @@ def prepare_data(fold_number: int):
         batch_size=64,
         random_seed=42,
         use_operating_condition_normalization=(USE_OPERATING_CONDITION_NORMALIZATION),
+        use_healthy_baseline_normalization=(
+            USE_HEALTHY_BASELINE_NORMALIZATION
+        ),
+        initial_flights=INITIAL_FLIGHTS,
     )
     return build_dl_loaders(config)
 
@@ -62,6 +69,25 @@ def validate_preprocessing(
     assert len(train_units) == 5
     assert len(validation_units) == 1
     assert train_units.isdisjoint(validation_units)
+    
+    healthy_references = standardizer.healthy_references
+    assert bool(healthy_references) == USE_HEALTHY_BASELINE_NORMALIZATION
+
+    if healthy_references:
+        assert standardizer.reference_model is None
+        assert set(healthy_references) == train_units | validation_units
+        assert set(standardizer.calibration_end_cycles) == set(healthy_references)
+
+        train_windows = [
+            window for window in train_windows
+            if window.cycle > standardizer.calibration_end_cycles[window.unit]
+        ]
+        validation_windows = [
+            window for window in validation_windows
+            if window.cycle > standardizer.calibration_end_cycles[window.unit]
+        ]
+
+        assert train_windows and validation_windows
 
     reference_model = standardizer.reference_model
 
@@ -81,7 +107,7 @@ def validate_preprocessing(
         steps = reference_model.named_steps
 
         assert steps["polynomial_features"].degree == 2
-        assert steps["ridge"].alpha == 10.0
+        assert steps["ridge"].alpha == 100.0
 
         assert (
             steps["condition_scaler"].n_samples_seen_
@@ -98,16 +124,18 @@ def validate_preprocessing(
 
             samples = features
 
-            if reference_model is not None:
-                samples = features.astype(np.float64, copy=True)
-                samples[:, 4:] -= reference_model.predict(
-                    features[:, :4]
-                )
+            if healthy_references:
+                reference = healthy_references[window.unit]
+                assert reference.shape == (14,)
 
-                residuals = transform_to_residuals(
-                    features,
-                    reference_model,
-                )
+                samples = features.astype(np.float64, copy=True)
+                samples[:, 4:] -= reference
+
+            elif reference_model is not None:
+                samples = features.astype(np.float64, copy=True)
+                samples[:, 4:] -= reference_model.predict(features[:, :4])
+
+                residuals = transform_to_residuals(features, reference_model)
 
                 np.testing.assert_array_equal(
                     residuals[:, :4],
@@ -119,7 +147,10 @@ def validate_preprocessing(
                 samples
             ).astype(np.float32)
 
-            actual = standardizer.transform(features[None, ...])
+            actual = standardizer.transform(
+                features[None, ...],
+                records=[window],
+            )
 
             assert actual.shape == (1, WINDOW_SIZE, 18)
             assert actual.dtype == np.float32
@@ -219,12 +250,19 @@ def save_history(history: list[dict], output_path: Path) -> None:
 
 
 @torch.no_grad()
-def save_validation_results(model, loader, fold_number, output_dir, device):
+def save_validation_results(model, loader, fold_number, output_dir, device, standardizer: FeatureStandardizer):
     checkpoint = torch.load(output_dir / "best_model.pt", map_location="cpu", weights_only=True)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
 
     _, records = split_windows_by_fold(load_window_metadata(), fold_number)
+    if standardizer.healthy_references:
+        records = [
+            record for record in records
+            if record.cycle > standardizer.calibration_end_cycles[record.unit]
+        ]
+
+    assert len(records) == len(loader.dataset)
     rows = []
     for features, targets in loader:
         predictions = model(features.to(device)).cpu().tolist()
@@ -283,11 +321,12 @@ def train_fold(fold_number: int) -> None:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_name = f"fold_{fold_number}_{timestamp}"
     
-    experiment_name = (
-        "seed_42_ocn_degree_2_alpha_10"
-        if USE_OPERATING_CONDITION_NORMALIZATION
-        else "lr_0p001"
-    )
+    if USE_HEALTHY_BASELINE_NORMALIZATION:
+        experiment_name = f"seed_42_hbn_initial_flights_{INITIAL_FLIGHTS}"
+    elif USE_OPERATING_CONDITION_NORMALIZATION:
+        experiment_name = "seed_42_ocn_degree_2_alpha_100"
+    else:
+        experiment_name = "lr_0p001"
     
     if VALIDATE_ONLY:
         experiment_name = f"validation_only_{experiment_name}"
@@ -314,6 +353,12 @@ def train_fold(fold_number: int) -> None:
                 scaler.reference_model is not None
             ),
             "sklearn_version": sklearn.__version__,
+            "healthy_references": scaler.healthy_references,
+            "calibration_end_cycles": scaler.calibration_end_cycles, 
+            "use_healthy_baseline_normalization": USE_HEALTHY_BASELINE_NORMALIZATION,
+            "initial_flights": (
+                INITIAL_FLIGHTS if USE_HEALTHY_BASELINE_NORMALIZATION else None
+            ),
         },
         output_dir / "preprocessing.joblib",
     )
@@ -333,19 +378,30 @@ def train_fold(fold_number: int) -> None:
     restored_standardizer = FeatureStandardizer(
         scaler=saved_preprocessing["standard_scaler"],
         reference_model=saved_preprocessing["reference_model"],
+        
+    healthy_references=saved_preprocessing["healthy_references"],
+    calibration_end_cycles=saved_preprocessing["calibration_end_cycles"],
     )
 
     _, validation_windows = split_windows_by_fold(
         load_window_metadata(),
         fold_number=fold_number,
     )
+    
+    if scaler.healthy_references:
+        validation_windows = [
+            window for window in validation_windows
+            if window.cycle > scaler.calibration_end_cycles[window.unit]
+    ]
+
+    window = validation_windows[0]
 
     with NCmapssDataLoader() as loader:
-        features, _ = loader.load_window(validation_windows[0])
+        features, _ = loader.load_window(window)
 
     np.testing.assert_array_equal(
-        restored_standardizer.transform(features),
-        scaler.transform(features),
+        restored_standardizer.transform(features[None, ...], [window]),
+        scaler.transform(features[None, ...], [window]),
     )
 
     if VALIDATE_ONLY:
@@ -447,7 +503,7 @@ def train_fold(fold_number: int) -> None:
         f"Best epoch: {best_epoch} | "
         f"Validation RMSE: {best_validation_mse ** 0.5:.4f}"
     )
-    save_validation_results(model, validation_loader, fold_number, output_dir, device)
+    save_validation_results(model, validation_loader, fold_number, output_dir, device, standardizer=scaler)
     print("Results:", output_dir)
     
 def main() -> None:

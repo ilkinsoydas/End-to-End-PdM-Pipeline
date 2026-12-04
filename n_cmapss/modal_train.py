@@ -113,6 +113,7 @@ def check_environment() -> dict:
         "validation_units": sorted(validation_units),
         "input_shape": features.shape,
         "training_module": train_tcn.__name__,
+        "validate_only": train_tcn.VALIDATE_ONLY,
     }
 
 
@@ -189,7 +190,6 @@ def check_gpu() -> dict:
 
 @app.function(
     image=image,
-    gpu="L4",
     cpu=2,
     memory=8192,
     volumes={
@@ -207,20 +207,34 @@ def train_remote_fold(fold_number: int) -> str:
     import json
     import platform
 
+    import joblib
     import sklearn
     import torch
 
     from n_cmapss.models import train_tcn
 
     assert 1 <= fold_number <= 6
-    assert train_tcn.get_device().type == "cuda"
-    assert train_tcn.USE_OPERATING_CONDITION_NORMALIZATION
-    assert not train_tcn.VALIDATE_ONLY
+    validate_only = train_tcn.VALIDATE_ONLY
+    use_hbn = train_tcn.USE_HEALTHY_BASELINE_NORMALIZATION
+    use_ocn = train_tcn.USE_OPERATING_CONDITION_NORMALIZATION
+    assert not (use_hbn and use_ocn)
+    if not validate_only:
+        assert train_tcn.get_device().type == "cuda"
+
+    if use_hbn:
+        experiment_name = f"seed_42_hbn_initial_flights_{train_tcn.INITIAL_FLIGHTS}"
+    elif use_ocn:
+        experiment_name = "seed_42_ocn_degree_2_alpha_100"
+    else:
+        experiment_name = "lr_0p001"
+    if validate_only:
+        experiment_name = f"validation_only_{experiment_name}"
 
     output_root = Path(REMOTE_PACKAGE) / "outputs"
-    experiment_dir = (
-        output_root / "tcn/window_256_stride_256"
-        / "seed_42_ocn_degree_2_alpha_10"
+    experiment_dir = output_root / "tcn/window_256_stride_256" / experiment_name
+    required_files = (
+        ("preprocessing.joblib", "execution_environment.json")
+        if validate_only else RESULT_FILES
     )
     previous_runs = set(experiment_dir.glob(f"fold_{fold_number}_*"))
 
@@ -232,16 +246,29 @@ def train_remote_fold(fold_number: int) -> str:
             raise RuntimeError("Yeni fold sonuç klasörü belirlenemedi.")
         run_dir = new_runs.pop()
 
+        preprocessing = joblib.load(run_dir / "preprocessing.joblib")
+        reference_model = preprocessing["reference_model"]
         environment = {
             "platform": "modal",
-            "gpu": torch.cuda.get_device_name(0),
+            "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
             "python_version": platform.python_version(),
             "torch_version": str(torch.__version__),
             "cuda_version": torch.version.cuda,
             "sklearn_version": sklearn.__version__,
             "fold": fold_number,
-            "degree": 2,
-            "alpha": 10.0,
+            "validation_only": validate_only,
+            "normalization": "healthy_baseline" if use_hbn else (
+                "operating_condition" if use_ocn else "none"
+            ),
+            "initial_flights": train_tcn.INITIAL_FLIGHTS if use_hbn else None,
+            "degree": (
+                reference_model.named_steps["polynomial_features"].degree
+                if reference_model is not None else None
+            ),
+            "alpha": (
+                reference_model.named_steps["ridge"].alpha
+                if reference_model is not None else None
+            ),
             "seed": 42,
         }
         (run_dir / "execution_environment.json").write_text(
@@ -249,7 +276,7 @@ def train_remote_fold(fold_number: int) -> str:
             encoding="utf-8",
         )
 
-        for filename in RESULT_FILES:
+        for filename in required_files:
             if not (run_dir / filename).is_file():
                 raise RuntimeError(f"Eksik sonuç dosyası: {filename}")
 
@@ -274,7 +301,12 @@ def download_results(run_path: str) -> Path:
     local_dir = LOCAL_PACKAGE / "outputs" / relative_path
     local_dir.mkdir(parents=True, exist_ok=True)
 
-    for filename in RESULT_FILES:
+    required_files = (
+        ("preprocessing.joblib", "execution_environment.json")
+        if relative_path.parent.name.startswith("validation_only_")
+        else RESULT_FILES
+    )
+    for filename in required_files:
         destination = local_dir / filename
         partial = destination.with_name(destination.name + ".part")
         remote_path = (relative_path / filename).as_posix()
@@ -298,19 +330,29 @@ def main(fold: int = 0, download_run: str = ""):
 
     if download_run:
         results = [download_run]
-    elif fold == 0:
-        results = train_remote_fold.map(
-            range(1, 7),
-            order_outputs=False,
-            return_exceptions=True,
-        )
     else:
-        results = [train_remote_fold.remote(fold)]
+        validate_only = check_environment.remote()["validate_only"]
+
+        remote_function = train_remote_fold
+        if not validate_only:
+            remote_function = remote_function.with_options(gpu="L4")
+        print(
+            "Mod: CPU doğrulaması" if validate_only else "Mod: L4 eğitimi",
+            flush=True,
+        )
+        if fold == 0:
+            results = remote_function.map(
+                range(1, 7),
+                order_outputs=False,
+                return_exceptions=True,
+            )
+        else:
+            results = [remote_function.remote(fold)]
 
     failures = []
     for result in results:
         if isinstance(result, Exception):
-            message = f"Eğitim başarısız: {result}"
+            message = f"Fold işlemi başarısız: {result}"
             failures.append(message)
             print(message, flush=True)
             continue
