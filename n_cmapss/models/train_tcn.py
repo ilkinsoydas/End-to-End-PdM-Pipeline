@@ -32,9 +32,10 @@ USE_OPERATING_CONDITION_NORMALIZATION = True
 VALIDATE_ONLY = False
 
 def get_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
     if torch.backends.mps.is_available():
         return torch.device("mps")
-
     return torch.device("cpu")
 
 def prepare_data(fold_number: int):
@@ -79,8 +80,8 @@ def validate_preprocessing(
         healthy_sample_count = len(healthy_windows) * WINDOW_SIZE
         steps = reference_model.named_steps
 
-        assert steps["polynomial_features"].degree == 1
-        assert steps["ridge"].alpha == 1.0
+        assert steps["polynomial_features"].degree == 2
+        assert steps["ridge"].alpha == 10.0
 
         assert (
             steps["condition_scaler"].n_samples_seen_
@@ -283,7 +284,7 @@ def train_fold(fold_number: int) -> None:
     run_name = f"fold_{fold_number}_{timestamp}"
     
     experiment_name = (
-        "seed_42_ocn_degree_1_alpha_1"
+        "seed_42_ocn_degree_2_alpha_10"
         if USE_OPERATING_CONDITION_NORMALIZATION
         else "lr_0p001"
     )

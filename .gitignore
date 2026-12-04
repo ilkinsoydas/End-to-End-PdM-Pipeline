@@ -1,6 +1,6 @@
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
 
 # Mac OS
 .DS_Store
@@ -29,3 +29,21 @@ n_cmapss/processed/
 *.tmp
 *.temp
 ~$*
+
+# Local credentials and environment variables
+.env
+.env.*
+!.env.example
+!.env.template
+.modal.toml
+
+# Python test and tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Incomplete downloads
+*.part
