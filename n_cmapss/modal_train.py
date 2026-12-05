@@ -217,16 +217,24 @@ def train_remote_fold(fold_number: int) -> str:
     validate_only = train_tcn.VALIDATE_ONLY
     use_hbn = train_tcn.USE_HEALTHY_BASELINE_NORMALIZATION
     use_ocn = train_tcn.USE_OPERATING_CONDITION_NORMALIZATION
-    assert not (use_hbn and use_ocn)
+    
     if not validate_only:
         assert train_tcn.get_device().type == "cuda"
 
-    if use_hbn:
-        experiment_name = f"seed_42_hbn_initial_flights_{train_tcn.INITIAL_FLIGHTS}"
+    if use_hbn and use_ocn:
+        experiment_name = (
+            f"seed_42_ocn_degree_2_alpha_1_hbn_initial_flights_"
+            f"{train_tcn.INITIAL_FLIGHTS}"
+        )
+    elif use_hbn:
+        experiment_name = (
+            f"seed_42_hbn_initial_flights_{train_tcn.INITIAL_FLIGHTS}"
+        )
     elif use_ocn:
-        experiment_name = "seed_42_ocn_degree_2_alpha_100"
+        experiment_name = "seed_42_ocn_degree_2_alpha_1"
     else:
         experiment_name = "lr_0p001"
+
     if validate_only:
         experiment_name = f"validation_only_{experiment_name}"
 
@@ -257,8 +265,11 @@ def train_remote_fold(fold_number: int) -> str:
             "sklearn_version": sklearn.__version__,
             "fold": fold_number,
             "validation_only": validate_only,
-            "normalization": "healthy_baseline" if use_hbn else (
-                "operating_condition" if use_ocn else "none"
+            "normalization": (
+                "ocn_hbn" if use_ocn and use_hbn
+                else "healthy_baseline" if use_hbn
+                else "operating_condition" if use_ocn
+                else "none"
             ),
             "initial_flights": train_tcn.INITIAL_FLIGHTS if use_hbn else None,
             "degree": (

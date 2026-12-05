@@ -28,7 +28,7 @@ from n_cmapss.preprocessing.inspect_data import decode_column_names
 import joblib
 import sklearn
 
-USE_OPERATING_CONDITION_NORMALIZATION = False
+USE_OPERATING_CONDITION_NORMALIZATION = True
 USE_HEALTHY_BASELINE_NORMALIZATION = True
 INITIAL_FLIGHTS = 3
 VALIDATE_ONLY = False
@@ -69,45 +69,26 @@ def validate_preprocessing(
     assert len(train_units) == 5
     assert len(validation_units) == 1
     assert train_units.isdisjoint(validation_units)
-    
-    healthy_references = standardizer.healthy_references
-    assert bool(healthy_references) == USE_HEALTHY_BASELINE_NORMALIZATION
-
-    if healthy_references:
-        assert standardizer.reference_model is None
-        assert set(healthy_references) == train_units | validation_units
-        assert set(standardizer.calibration_end_cycles) == set(healthy_references)
-
-        train_windows = [
-            window for window in train_windows
-            if window.cycle > standardizer.calibration_end_cycles[window.unit]
-        ]
-        validation_windows = [
-            window for window in validation_windows
-            if window.cycle > standardizer.calibration_end_cycles[window.unit]
-        ]
-
-        assert train_windows and validation_windows
 
     reference_model = standardizer.reference_model
+    healthy_references = standardizer.healthy_references
 
     assert (reference_model is not None) == (
         USE_OPERATING_CONDITION_NORMALIZATION
     )
 
-    assert standardizer.scaler.n_samples_seen_ == (
-        len(train_windows) * WINDOW_SIZE
+    assert bool(healthy_references) == (
+        USE_HEALTHY_BASELINE_NORMALIZATION
     )
 
     if reference_model is not None:
         healthy_windows = select_healthy_windows(train_windows)
-        assert healthy_windows
-
         healthy_sample_count = len(healthy_windows) * WINDOW_SIZE
+
         steps = reference_model.named_steps
 
         assert steps["polynomial_features"].degree == 2
-        assert steps["ridge"].alpha == 100.0
+        assert steps["ridge"].alpha == 1.0
 
         assert (
             steps["condition_scaler"].n_samples_seen_
@@ -118,30 +99,42 @@ def validate_preprocessing(
             == healthy_sample_count
         )
 
+    if healthy_references:
+        assert set(healthy_references) == train_units | validation_units
+        assert set(standardizer.calibration_end_cycles) == set(
+            healthy_references
+        )
+
+        train_windows = [
+            window for window in train_windows
+            if window.cycle
+            > standardizer.calibration_end_cycles[window.unit]
+        ]
+
+        validation_windows = [
+            window for window in validation_windows
+            if window.cycle
+            > standardizer.calibration_end_cycles[window.unit]
+        ]
+
+    assert train_windows and validation_windows
+
+    assert standardizer.scaler.n_samples_seen_ == (
+        len(train_windows) * WINDOW_SIZE
+    )
+
     with NCmapssDataLoader() as loader:
         for window in (train_windows[0], validation_windows[0]):
             features, _ = loader.load_window(window)
+            samples = features.astype(np.float64, copy=True)
 
-            samples = features
+            if reference_model is not None:
+                samples[:, 4:] -= reference_model.predict(
+                    features[:, :4]
+                )
 
             if healthy_references:
-                reference = healthy_references[window.unit]
-                assert reference.shape == (14,)
-
-                samples = features.astype(np.float64, copy=True)
-                samples[:, 4:] -= reference
-
-            elif reference_model is not None:
-                samples = features.astype(np.float64, copy=True)
-                samples[:, 4:] -= reference_model.predict(features[:, :4])
-
-                residuals = transform_to_residuals(features, reference_model)
-
-                np.testing.assert_array_equal(
-                    residuals[:, :4],
-                    features[:, :4],
-                )
-                np.testing.assert_allclose(residuals, samples)
+                samples[:, 4:] -= healthy_references[window.unit]
 
             expected = standardizer.scaler.transform(
                 samples
@@ -321,16 +314,23 @@ def train_fold(fold_number: int) -> None:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_name = f"fold_{fold_number}_{timestamp}"
     
-    if USE_HEALTHY_BASELINE_NORMALIZATION:
+    if (
+        USE_OPERATING_CONDITION_NORMALIZATION
+        and USE_HEALTHY_BASELINE_NORMALIZATION
+    ):
+        experiment_name = (
+            f"seed_42_ocn_degree_2_alpha_1_hbn_initial_flights_{INITIAL_FLIGHTS}"
+        )
+    elif USE_HEALTHY_BASELINE_NORMALIZATION:
         experiment_name = f"seed_42_hbn_initial_flights_{INITIAL_FLIGHTS}"
     elif USE_OPERATING_CONDITION_NORMALIZATION:
-        experiment_name = "seed_42_ocn_degree_2_alpha_100"
+        experiment_name = "seed_42_ocn_degree_2_alpha_1"
     else:
         experiment_name = "lr_0p001"
     
     if VALIDATE_ONLY:
         experiment_name = f"validation_only_{experiment_name}"
-    
+
     output_dir = (
         Path(__file__).resolve().parents[1]
         / "outputs"

@@ -1,11 +1,15 @@
 from dataclasses import dataclass, field
 from collections.abc import Sequence
-from torch.utils.data import DataLoader, TensorDataset
-from n_cmapss.preprocessing.create_windows import WindowRecord
-from sklearn.preprocessing import StandardScaler
-from n_cmapss.preprocessing.config import WINDOW_SIZE
 
+import numpy as np
+import torch
+
+from torch.utils.data import DataLoader, TensorDataset
+from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
+
+from n_cmapss.preprocessing.create_windows import WindowRecord
+from n_cmapss.preprocessing.config import WINDOW_SIZE
 
 from n_cmapss.features.operating_condition_normalization import (
     transform_to_residuals,
@@ -13,14 +17,10 @@ from n_cmapss.features.operating_condition_normalization import (
     select_healthy_windows,
 )
 
-import numpy as np
-import torch 
-
 from n_cmapss.features.healthy_baseline_normalization import (
     transform_to_baseline_differences,
-    fit_healthy_baselines
+    fit_healthy_baselines,
 )
-
 
 from n_cmapss.preprocessing.data_loader import (
     NCmapssDataLoader,
@@ -28,6 +28,7 @@ from n_cmapss.preprocessing.data_loader import (
     load_window_metadata,
     split_windows_by_fold,
 )
+
 
 @dataclass(frozen=True)
 class DLSequenceConfig:
@@ -39,7 +40,7 @@ class DLSequenceConfig:
     use_operating_condition_normalization: bool = False
     use_healthy_baseline_normalization: bool = False
     initial_flights: int = 3
-    
+
     def __post_init__(self) -> None:
         if not 1 <= self.fold_number <= 6:
             raise ValueError("Fold number must be between 1 and 6.")
@@ -50,15 +51,7 @@ class DLSequenceConfig:
         if self.initial_flights < 1:
             raise ValueError("initial_flights must be positive.")
 
-        if (
-            self.use_operating_condition_normalization
-            and self.use_healthy_baseline_normalization
-        ):
-            raise ValueError(
-                "Operating condition and healthy baseline normalization "
-                "cannot be enabled together."
-            )
-        
+
 @dataclass(frozen=True)
 class FeatureStandardizer:
     scaler: StandardScaler
@@ -77,11 +70,9 @@ class FeatureStandardizer:
     ) -> "FeatureStandardizer":
         if not windows:
             raise ValueError("Training windows cannot be empty.")
-        
+
         healthy_references = healthy_references or {}
         calibration_end_cycles = calibration_end_cycles or {}
-
-        assert not (reference_model is not None and healthy_references)
 
         scaler = StandardScaler()
 
@@ -90,17 +81,18 @@ class FeatureStandardizer:
                 windows,
                 batch_size=read_batch_size,
             ):
+                if reference_model is not None:
+                    features = transform_to_residuals(
+                        features,
+                        reference_model,
+                    )
+
                 if healthy_references:
                     features = transform_to_baseline_differences(
                         features,
                         records,
                         healthy_references,
                         calibration_end_cycles,
-                    )
-                elif reference_model is not None:
-                    features = transform_to_residuals(
-                        features,
-                        reference_model,
                     )
 
                 flattened = features.reshape(-1, 18)
@@ -132,13 +124,22 @@ class FeatureStandardizer:
         if not np.isfinite(features).all():
             raise ValueError("Features contain NaN or infinite values.")
 
+        original_shape = features.shape
+
+        if self.reference_model is not None:
+            features = transform_to_residuals(
+                features,
+                self.reference_model,
+            )
+
         if self.healthy_references:
             if records is None:
                 raise ValueError(
                     "Window records are required for healthy baseline normalization."
                 )
 
-            assert self.reference_model is None
+            if features.ndim == 2:
+                features = features[None, ...]
 
             features = transform_to_baseline_differences(
                 features,
@@ -147,19 +148,16 @@ class FeatureStandardizer:
                 self.calibration_end_cycles,
             )
 
-        elif self.reference_model is not None:
-            features = transform_to_residuals(
-                features,
-                self.reference_model,
-            )
+        normalized = self.scaler.transform(
+            features.reshape(-1, 18)
+        )
 
-        normalized = self.scaler.transform(features.reshape(-1, 18))
-
-        return normalized.reshape(features.shape).astype(
+        return normalized.reshape(original_shape).astype(
             np.float32,
             copy=False,
-        )   
-            
+        )
+
+
 def prepare_fold(
     config: DLSequenceConfig,
 ) -> tuple[
@@ -168,22 +166,33 @@ def prepare_fold(
     FeatureStandardizer,
 ]:
     windows = load_window_metadata()
-    
+
     train_windows, validation_windows = split_windows_by_fold(
         windows,
-        fold_number=config.fold_number
+        fold_number=config.fold_number,
     )
-    
+
     reference_model = None
     healthy_references = {}
     calibration_end_cycles = {}
-    
+
+    if config.use_operating_condition_normalization:
+        healthy_windows = select_healthy_windows(train_windows)
+
+        reference_model = fit_reference_model(
+            healthy_windows,
+            degree=2,
+            alpha=1.0,
+        )
+
     if config.use_healthy_baseline_normalization:
         for records in (train_windows, validation_windows):
             references, end_cycles = fit_healthy_baselines(
                 records,
                 initial_flights=config.initial_flights,
+                reference_model=reference_model,
             )
+
             healthy_references.update(references)
             calibration_end_cycles.update(end_cycles)
 
@@ -191,6 +200,7 @@ def prepare_fold(
             window for window in train_windows
             if window.cycle > calibration_end_cycles[window.unit]
         ]
+
         validation_windows = [
             window for window in validation_windows
             if window.cycle > calibration_end_cycles[window.unit]
@@ -198,14 +208,6 @@ def prepare_fold(
 
         assert train_windows and validation_windows
 
-    elif config.use_operating_condition_normalization:
-        healthy_windows = select_healthy_windows(train_windows)
-        reference_model = fit_reference_model(
-            healthy_windows,
-            degree=2,
-            alpha=100.0,
-        )
-    
     scaler = FeatureStandardizer.fit(
         train_windows,
         read_batch_size=config.batch_size,
@@ -213,7 +215,9 @@ def prepare_fold(
         healthy_references=healthy_references,
         calibration_end_cycles=calibration_end_cycles,
     )
+
     return train_windows, validation_windows, scaler
+
 
 def load_normalized_sequences(
     windows: Sequence[WindowRecord],
@@ -221,28 +225,34 @@ def load_normalized_sequences(
     read_batch_size: int = 64,
 ) -> tuple[np.ndarray, np.ndarray]:
     if not windows:
-        raise ValueError("Windows list cannot be empty")
-    
+        raise ValueError("Windows list cannot be empty.")
+
     sequences = np.empty(
         (len(windows), WINDOW_SIZE, 18),
-        dtype = np.float32,
+        dtype=np.float32,
     )
+
     targets = np.empty(len(windows), dtype=np.float32)
-    
+
     offset = 0
-    
+
     with NCmapssDataLoader() as loader:
         for features, batch_targets, records in loader.iter_batches(
             windows,
             batch_size=read_batch_size,
         ):
             batch_end = offset + len(records)
-            
-            sequences[offset:batch_end] = scaler.transform(features, records)
+
+            sequences[offset:batch_end] = scaler.transform(
+                features,
+                records,
+            )
             targets[offset:batch_end] = batch_targets
-            
+
             offset = batch_end
+
     return sequences, targets
+
 
 def create_tensor_dataset(
     sequences: np.ndarray,
@@ -253,9 +263,9 @@ def create_tensor_dataset(
             f"Expected shape (N, {WINDOW_SIZE}, 18), "
             f"found {sequences.shape}."
         )
-    
+
     if targets.shape != (len(sequences),):
-        raise ValueError("Each sequence must have one RUL target")
+        raise ValueError("Each sequence must have one RUL target.")
 
     features_tensor = torch.from_numpy(
         np.ascontiguousarray(
@@ -263,43 +273,44 @@ def create_tensor_dataset(
             dtype=np.float32,
         )
     )
-    
+
     targets_tensor = torch.from_numpy(
         np.ascontiguousarray(targets, dtype=np.float32)
     )
-    
+
     return TensorDataset(features_tensor, targets_tensor)
+
 
 def build_dl_loaders(
     config: DLSequenceConfig,
 ) -> tuple[DataLoader, DataLoader, FeatureStandardizer, list[str]]:
     train_windows, validation_windows, scaler = prepare_fold(config)
-    
+
     train_sequences, train_targets = load_normalized_sequences(
         train_windows,
         scaler,
         read_batch_size=config.batch_size,
     )
-    
+
     validation_sequences, validation_targets = load_normalized_sequences(
         validation_windows,
         scaler,
         read_batch_size=config.batch_size,
     )
-    
+
     train_dataset = create_tensor_dataset(
         train_sequences,
         train_targets,
     )
-    
+
     validation_dataset = create_tensor_dataset(
         validation_sequences,
         validation_targets,
     )
-    
+
     generator = torch.Generator()
     generator.manual_seed(config.random_seed)
-    
+
     train_loader = DataLoader(
         train_dataset,
         batch_size=config.batch_size,
@@ -309,7 +320,7 @@ def build_dl_loaders(
         pin_memory=config.pin_memory,
         drop_last=False,
     )
-    
+
     validation_loader = DataLoader(
         validation_dataset,
         batch_size=config.batch_size,
@@ -335,9 +346,3 @@ if __name__ == "__main__":
     print("Validation windows:", len(validation_loader.dataset))
     print("Input shape:", features.shape)
     print("Target shape:", targets.shape)
-
-
-
-
-
-
