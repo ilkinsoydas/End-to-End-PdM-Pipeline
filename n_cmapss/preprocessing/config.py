@@ -4,7 +4,7 @@ from pathlib import Path
 N_CMAPSS_DIR = Path(__file__).resolve().parent.parent
 DATA_PATH = N_CMAPSS_DIR / "data" / "N-CMAPSS_DS02-006.h5"
 
-WINDOW_SIZE = 256
+WINDOW_SIZE = 512
 STRIDE = 256
 
 OUTPUT_DIR = (
