@@ -234,6 +234,12 @@ def train_remote_fold(fold_number: int) -> str:
         experiment_name = "seed_42_ocn_degree_2_alpha_1"
     else:
         experiment_name = "lr_0p001"
+        
+    if train_tcn.USE_WEIGHTED_MSE:
+        experiment_name += (
+            f"_wmse_rul_le_{train_tcn.CRITICAL_RUL_THRESHOLD:g}"
+            f"_weight_{train_tcn.CRITICAL_RUL_WEIGHT:g}"
+        )
 
     if validate_only:
         experiment_name = f"validation_only_{experiment_name}"
@@ -281,6 +287,14 @@ def train_remote_fold(fold_number: int) -> str:
                 if reference_model is not None else None
             ),
             "seed": 42,
+            "training_loss": (
+                "weighted_mse" if train_tcn.USE_WEIGHTED_MSE else "mse"
+            ),
+            "critical_rul_threshold": train_tcn.CRITICAL_RUL_THRESHOLD,
+            "critical_rul_weight": (
+                train_tcn.CRITICAL_RUL_WEIGHT
+                if train_tcn.USE_WEIGHTED_MSE else 1.0
+            ),
         }
         (run_dir / "execution_environment.json").write_text(
             json.dumps(environment, indent=2),

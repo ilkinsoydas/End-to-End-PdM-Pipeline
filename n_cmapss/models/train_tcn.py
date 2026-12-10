@@ -30,8 +30,11 @@ import sklearn
 
 USE_OPERATING_CONDITION_NORMALIZATION = True
 USE_HEALTHY_BASELINE_NORMALIZATION = True
-INITIAL_FLIGHTS = 1
+INITIAL_FLIGHTS = 2
 VALIDATE_ONLY = False
+USE_WEIGHTED_MSE = True
+CRITICAL_RUL_THRESHOLD = 20.0
+CRITICAL_RUL_WEIGHT = 2.0
 
 
 def get_device() -> torch.device:
@@ -177,7 +180,16 @@ def train_one_epoch(
         optimizer.zero_grad(set_to_none=True)
         
         predictions = model(features)
-        loss = criterion(predictions, targets)
+        if USE_WEIGHTED_MSE:
+            errors = (predictions - targets).square()
+            weights = torch.where(
+                targets <= CRITICAL_RUL_THRESHOLD,
+                CRITICAL_RUL_WEIGHT,
+                1.0,
+            )
+            loss = (weights * errors).mean()
+        else:
+            loss = criterion(predictions, targets)
         
         if not torch.isfinite(loss).item():
             raise RuntimeError("Training loss became NaN or infinite.")
@@ -327,7 +339,11 @@ def train_fold(fold_number: int) -> None:
         experiment_name = "seed_42_ocn_degree_2_alpha_1"
     else:
         experiment_name = "lr_0p001"
-    
+    if USE_WEIGHTED_MSE:
+        experiment_name += (
+            f"_wmse_rul_le_{CRITICAL_RUL_THRESHOLD:g}"
+            f"_weight_{CRITICAL_RUL_WEIGHT:g}"
+        )
     if VALIDATE_ONLY:
         experiment_name = f"validation_only_{experiment_name}"
 
@@ -420,7 +436,7 @@ def train_fold(fold_number: int) -> None:
     for epoch in range(1, max_epochs + 1):
         epoch_start = time.perf_counter()
         
-        train_mse = train_one_epoch(
+        train_loss = train_one_epoch(
             model=model,
             loader=train_loader,
             optimizer=optimizer,
@@ -466,6 +482,11 @@ def train_fold(fold_number: int) -> None:
                     "window_size": WINDOW_SIZE,
                     "stride": STRIDE,
                     "dataset_version": f"window_{WINDOW_SIZE}_stride_{STRIDE}",
+                    "training_loss_type": "weighted_mse" if USE_WEIGHTED_MSE else "mse",
+                    "critical_rul_threshold": CRITICAL_RUL_THRESHOLD,
+                    "critical_rul_weight": (
+                        CRITICAL_RUL_WEIGHT if USE_WEIGHTED_MSE else 1.0
+                    ),
                 },
                 output_dir / "best_model.pt",
             )
@@ -475,7 +496,8 @@ def train_fold(fold_number: int) -> None:
         history.append(
             {
                 "epoch": epoch,
-                "train_mse": train_mse,
+                "train_loss": train_loss,
+                "training_loss_type": "weighted_mse" if USE_WEIGHTED_MSE else "mse",
                 "validation_mse": validation_mse,
                 "validation_rmse": validation_mse ** 0.5,
                 "epoch_seconds": epoch_seconds,
@@ -489,7 +511,7 @@ def train_fold(fold_number: int) -> None:
         
         print(
             f"Epoch {epoch}/{max_epochs} | "
-            f"Train MSE: {train_mse:.4f} | "
+            f"Train loss: {train_loss:.4f} | "
             f"Validation MSE: {validation_mse:.4f} | "
             f"Validation RMSE: {validation_mse ** 0.5:.4f}",
             flush=True,
