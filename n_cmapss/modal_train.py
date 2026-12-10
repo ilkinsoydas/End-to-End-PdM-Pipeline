@@ -84,7 +84,7 @@ def check_environment() -> dict:
     )
 
     assert DATA_PATH.is_file()
-    assert WINDOW_SIZE == 128 and STRIDE == 128
+    assert WINDOW_SIZE == 64 and STRIDE == 64
 
     windows = load_window_metadata()
     train_windows, validation_windows = split_windows_by_fold(
