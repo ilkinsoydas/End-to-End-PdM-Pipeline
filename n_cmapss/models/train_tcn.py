@@ -32,9 +32,14 @@ USE_OPERATING_CONDITION_NORMALIZATION = True
 USE_HEALTHY_BASELINE_NORMALIZATION = True
 INITIAL_FLIGHTS = 2
 VALIDATE_ONLY = False
+
 USE_WEIGHTED_MSE = True
 CRITICAL_RUL_THRESHOLD = 20.0
-CRITICAL_RUL_WEIGHT = 5.0
+CRITICAL_RUL_WEIGHT = 2.0
+
+USE_ASYMMETRIC_LOSS = True
+CRITICAL_UNDERESTIMATION_WEIGHT = 2.0
+CRITICAL_OVERESTIMATION_WEIGHT = 4.0
 
 
 def get_device() -> torch.device:
@@ -180,7 +185,20 @@ def train_one_epoch(
         optimizer.zero_grad(set_to_none=True)
         
         predictions = model(features)
-        if USE_WEIGHTED_MSE:
+        if USE_ASYMMETRIC_LOSS:
+            errors = predictions - targets
+            critical_weights = torch.where(
+                errors > 0,
+                CRITICAL_OVERESTIMATION_WEIGHT,
+                CRITICAL_UNDERESTIMATION_WEIGHT,
+            )
+            weights = torch.where(
+                targets <= CRITICAL_RUL_THRESHOLD,
+                critical_weights,
+                1.0,
+            )
+            loss = (weights * errors.square()).mean()
+        elif USE_WEIGHTED_MSE:
             errors = (predictions - targets).square()
             weights = torch.where(
                 targets <= CRITICAL_RUL_THRESHOLD,
@@ -339,7 +357,13 @@ def train_fold(fold_number: int) -> None:
         experiment_name = "seed_42_ocn_degree_2_alpha_1"
     else:
         experiment_name = "lr_0p001"
-    if USE_WEIGHTED_MSE:
+    if USE_ASYMMETRIC_LOSS:
+        experiment_name += (
+            f"_asym_mse_rul_le_{CRITICAL_RUL_THRESHOLD:g}"
+            f"_under_{CRITICAL_UNDERESTIMATION_WEIGHT:g}"
+            f"_over_{CRITICAL_OVERESTIMATION_WEIGHT:g}"
+        )
+    elif USE_WEIGHTED_MSE:
         experiment_name += (
             f"_wmse_rul_le_{CRITICAL_RUL_THRESHOLD:g}"
             f"_weight_{CRITICAL_RUL_WEIGHT:g}"
@@ -482,11 +506,23 @@ def train_fold(fold_number: int) -> None:
                     "window_size": WINDOW_SIZE,
                     "stride": STRIDE,
                     "dataset_version": f"window_{WINDOW_SIZE}_stride_{STRIDE}",
-                    "training_loss_type": "weighted_mse" if USE_WEIGHTED_MSE else "mse",
+                    "training_loss_type": (
+                        "asymmetric_mse" if USE_ASYMMETRIC_LOSS
+                        else "weighted_mse" if USE_WEIGHTED_MSE
+                        else "mse"
+                    ),
                     "critical_rul_threshold": CRITICAL_RUL_THRESHOLD,
                     "critical_rul_weight": (
-                        CRITICAL_RUL_WEIGHT if USE_WEIGHTED_MSE else 1.0
+                        None if USE_ASYMMETRIC_LOSS
+                        else CRITICAL_RUL_WEIGHT if USE_WEIGHTED_MSE
+                        else 1.0
                     ),
+                    "critical_underestimation_weight": (
+                        CRITICAL_UNDERESTIMATION_WEIGHT if USE_ASYMMETRIC_LOSS else None
+                    ),
+                    "critical_overestimation_weight": (
+                        CRITICAL_OVERESTIMATION_WEIGHT if USE_ASYMMETRIC_LOSS else None
+),
                 },
                 output_dir / "best_model.pt",
             )
@@ -497,7 +533,11 @@ def train_fold(fold_number: int) -> None:
             {
                 "epoch": epoch,
                 "train_loss": train_loss,
-                "training_loss_type": "weighted_mse" if USE_WEIGHTED_MSE else "mse",
+                "training_loss_type": (
+                    "asymmetric_mse" if USE_ASYMMETRIC_LOSS
+                    else "weighted_mse" if USE_WEIGHTED_MSE
+                    else "mse"
+                ),
                 "validation_mse": validation_mse,
                 "validation_rmse": validation_mse ** 0.5,
                 "epoch_seconds": epoch_seconds,
