@@ -40,6 +40,7 @@ class DLSequenceConfig:
     use_operating_condition_normalization: bool = False
     use_healthy_baseline_normalization: bool = False
     initial_flights: int = 3
+    include_raw_sensors: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.fold_number <= 6:
@@ -58,6 +59,7 @@ class FeatureStandardizer:
     reference_model: Pipeline | None = None
     healthy_references: dict[int, np.ndarray] = field(default_factory=dict)
     calibration_end_cycles: dict[int, int] = field(default_factory=dict)
+    include_raw_sensors: bool = False
 
     @classmethod
     def fit(
@@ -67,6 +69,7 @@ class FeatureStandardizer:
         reference_model: Pipeline | None = None,
         healthy_references: dict[int, np.ndarray] | None = None,
         calibration_end_cycles: dict[int, int] | None = None,
+        include_raw_sensors: bool = False,
     ) -> "FeatureStandardizer":
         if not windows:
             raise ValueError("Training windows cannot be empty.")
@@ -81,6 +84,7 @@ class FeatureStandardizer:
                 windows,
                 batch_size=read_batch_size,
             ):
+                raw_features = features.copy() if include_raw_sensors else None
                 if reference_model is not None:
                     features = transform_to_residuals(
                         features,
@@ -95,7 +99,13 @@ class FeatureStandardizer:
                         calibration_end_cycles,
                     )
 
-                flattened = features.reshape(-1, 18)
+                if include_raw_sensors:
+                    features = np.concatenate(
+                        (raw_features, features[..., 4:]),
+                        axis=-1,
+                    )
+
+                flattened = features.reshape(-1, features.shape[-1])
 
                 if not np.isfinite(flattened).all():
                     raise ValueError(
@@ -109,6 +119,7 @@ class FeatureStandardizer:
             reference_model=reference_model,
             healthy_references=healthy_references,
             calibration_end_cycles=calibration_end_cycles,
+            include_raw_sensors=include_raw_sensors,
         )
 
     def transform(
@@ -125,6 +136,8 @@ class FeatureStandardizer:
             raise ValueError("Features contain NaN or infinite values.")
 
         original_shape = features.shape
+        raw_features = features.copy() if self.include_raw_sensors else None
+
 
         if self.reference_model is not None:
             features = transform_to_residuals(
@@ -147,12 +160,19 @@ class FeatureStandardizer:
                 self.healthy_references,
                 self.calibration_end_cycles,
             )
+        features = features.reshape(original_shape)
 
+        if self.include_raw_sensors:
+            features = np.concatenate(
+                (raw_features, features[..., 4:]),
+                axis=-1,
+            )
+        output_shape = features.shape
         normalized = self.scaler.transform(
-            features.reshape(-1, 18)
+            features.reshape(-1, output_shape[-1])
         )
 
-        return normalized.reshape(original_shape).astype(
+        return normalized.reshape(output_shape).astype(
             np.float32,
             copy=False,
         )
@@ -214,6 +234,7 @@ def prepare_fold(
         reference_model=reference_model,
         healthy_references=healthy_references,
         calibration_end_cycles=calibration_end_cycles,
+        include_raw_sensors=config.include_raw_sensors,
     )
 
     return train_windows, validation_windows, scaler
@@ -228,7 +249,7 @@ def load_normalized_sequences(
         raise ValueError("Windows list cannot be empty.")
 
     sequences = np.empty(
-        (len(windows), WINDOW_SIZE, 18),
+        (len(windows), WINDOW_SIZE, scaler.scaler.n_features_in_),
         dtype=np.float32,
     )
 
@@ -258,9 +279,13 @@ def create_tensor_dataset(
     sequences: np.ndarray,
     targets: np.ndarray,
 ) -> TensorDataset:
-    if sequences.ndim != 3 or sequences.shape[1:] != (WINDOW_SIZE, 18):
+    if (
+        sequences.ndim != 3
+        or sequences.shape[1] != WINDOW_SIZE
+        or sequences.shape[2] not in (18, 32)
+    ):
         raise ValueError(
-            f"Expected shape (N, {WINDOW_SIZE}, 18), "
+            f"Expected shape (N, {WINDOW_SIZE}, 18 or 32), "
             f"found {sequences.shape}."
         )
 
@@ -330,7 +355,15 @@ def build_dl_loaders(
         drop_last=False,
     )
 
-    return train_loader, validation_loader, scaler, load_feature_names()
+    feature_names = load_feature_names()
+    if config.include_raw_sensors:
+        feature_names = [
+            *feature_names[:4],
+            *(f"raw_{name}" for name in feature_names[4:]),
+            *(f"residual_{name}" for name in feature_names[4:]),
+        ]
+
+    return train_loader, validation_loader, scaler, feature_names
 
 
 if __name__ == "__main__":

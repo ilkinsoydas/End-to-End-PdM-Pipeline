@@ -136,21 +136,23 @@ def check_gpu() -> dict:
         evaluate,
         get_device,
         train_one_epoch,
+        INCLUDE_RAW_SENSORS,
     )
 
     torch.manual_seed(42)
 
     device = get_device()
     assert device.type == "cuda", "CUDA cihazı seçilemedi."
+    input_channels = 32 if INCLUDE_RAW_SENSORS else 18
 
     model = TCNRegressor(
-        input_channels=18,
+        input_channels=input_channels,
         channels=(32, 32, 64, 64, 64, 64, 64),
         kernel_size=3,
         dropout=0.01,
     ).to(device)
 
-    features = torch.randn(64, 18, 256)
+    features = torch.randn(64, input_channels, 256)
     targets = torch.rand(64) * 80
 
     loader = DataLoader(
@@ -246,6 +248,8 @@ def train_remote_fold(fold_number: int) -> str:
             f"_wmse_rul_le_{train_tcn.CRITICAL_RUL_THRESHOLD:g}"
             f"_weight_{train_tcn.CRITICAL_RUL_WEIGHT:g}"
         )
+    if train_tcn.INCLUDE_RAW_SENSORS:
+        experiment_name += "_raw_residual_32ch"
 
     if validate_only:
         experiment_name = f"validation_only_{experiment_name}"
@@ -312,6 +316,11 @@ def train_remote_fold(fold_number: int) -> str:
                 train_tcn.CRITICAL_OVERESTIMATION_WEIGHT
                 if train_tcn.USE_ASYMMETRIC_LOSS else None
             ),
+            "include_raw_sensors": preprocessing.get("include_raw_sensors", False),
+            "input_channels": int(
+                preprocessing["standard_scaler"].n_features_in_
+            ),
+            "feature_names": preprocessing["feature_names"],
         }
         (run_dir / "execution_environment.json").write_text(
             json.dumps(environment, indent=2),

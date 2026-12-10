@@ -41,6 +41,8 @@ USE_ASYMMETRIC_LOSS = False
 CRITICAL_UNDERESTIMATION_WEIGHT = 2.0
 CRITICAL_OVERESTIMATION_WEIGHT = 4.0
 
+INCLUDE_RAW_SENSORS = True
+
 
 def get_device() -> torch.device:
     if torch.cuda.is_available():
@@ -59,6 +61,7 @@ def prepare_data(fold_number: int):
             USE_HEALTHY_BASELINE_NORMALIZATION
         ),
         initial_flights=INITIAL_FLIGHTS,
+        include_raw_sensors=INCLUDE_RAW_SENSORS,
     )
     return build_dl_loaders(config)
 
@@ -130,6 +133,10 @@ def validate_preprocessing(
     assert standardizer.scaler.n_samples_seen_ == (
         len(train_windows) * WINDOW_SIZE
     )
+    
+    assert standardizer.include_raw_sensors == INCLUDE_RAW_SENSORS
+    input_channels = 32 if INCLUDE_RAW_SENSORS else 18
+    assert standardizer.scaler.n_features_in_ == input_channels
 
     with NCmapssDataLoader() as loader:
         for window in (train_windows[0], validation_windows[0]):
@@ -144,6 +151,12 @@ def validate_preprocessing(
             if healthy_references:
                 samples[:, 4:] -= healthy_references[window.unit]
 
+            if standardizer.include_raw_sensors:
+                samples = np.concatenate(
+                    (features, samples[:, 4:]),
+                    axis=-1,
+                )
+
             expected = standardizer.scaler.transform(
                 samples
             ).astype(np.float32)
@@ -153,7 +166,7 @@ def validate_preprocessing(
                 records=[window],
             )
 
-            assert actual.shape == (1, WINDOW_SIZE, 18)
+            assert actual.shape == (1, WINDOW_SIZE, input_channels)
             assert actual.dtype == np.float32
             assert np.isfinite(actual).all()
 
@@ -368,6 +381,9 @@ def train_fold(fold_number: int) -> None:
             f"_wmse_rul_le_{CRITICAL_RUL_THRESHOLD:g}"
             f"_weight_{CRITICAL_RUL_WEIGHT:g}"
         )
+    if INCLUDE_RAW_SENSORS:
+        experiment_name += "_raw_residual_32ch"
+
     if VALIDATE_ONLY:
         experiment_name = f"validation_only_{experiment_name}"
 
@@ -399,6 +415,7 @@ def train_fold(fold_number: int) -> None:
             "initial_flights": (
                 INITIAL_FLIGHTS if USE_HEALTHY_BASELINE_NORMALIZATION else None
             ),
+            "include_raw_sensors": scaler.include_raw_sensors,
         },
         output_dir / "preprocessing.joblib",
     )
@@ -418,9 +435,9 @@ def train_fold(fold_number: int) -> None:
     restored_standardizer = FeatureStandardizer(
         scaler=saved_preprocessing["standard_scaler"],
         reference_model=saved_preprocessing["reference_model"],
-        
-    healthy_references=saved_preprocessing["healthy_references"],
-    calibration_end_cycles=saved_preprocessing["calibration_end_cycles"],
+        include_raw_sensors=saved_preprocessing.get("include_raw_sensors", False),
+        healthy_references=saved_preprocessing["healthy_references"],
+        calibration_end_cycles=saved_preprocessing["calibration_end_cycles"],
     )
 
     _, validation_windows = split_windows_by_fold(
@@ -522,7 +539,8 @@ def train_fold(fold_number: int) -> None:
                     ),
                     "critical_overestimation_weight": (
                         CRITICAL_OVERESTIMATION_WEIGHT if USE_ASYMMETRIC_LOSS else None
-),
+                    ),
+                    "include_raw_sensors": scaler.include_raw_sensors,
                 },
                 output_dir / "best_model.pt",
             )
