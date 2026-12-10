@@ -1,4 +1,5 @@
 from pathlib import Path, PurePosixPath
+from n_cmapss.preprocessing.config import WINDOW_SIZE, STRIDE
 
 import modal
 
@@ -40,10 +41,12 @@ for directory in ("models", "features", "preprocessing"):
         ignore=["**/__pycache__/**", "**/*.pyc"],
     )
 
+window_directory = f"window_{WINDOW_SIZE}_stride_{STRIDE}"
+
 for filename in ("window_metadata.csv", "split_folds.json"):
     image = image.add_local_file(
-        LOCAL_PACKAGE / "processed/window_256_stride_256" / filename,
-        f"{REMOTE_PACKAGE}/processed/window_256_stride_256/{filename}",
+        LOCAL_PACKAGE / "processed" / window_directory / filename,
+        f"{REMOTE_PACKAGE}/processed/{window_directory}/{filename}",
     )
 
 data_volume = modal.Volume.from_name(
@@ -81,7 +84,7 @@ def check_environment() -> dict:
     )
 
     assert DATA_PATH.is_file()
-    assert WINDOW_SIZE == 256 and STRIDE == 256
+    assert WINDOW_SIZE == 512 and STRIDE == 256
 
     windows = load_window_metadata()
     train_windows, validation_windows = split_windows_by_fold(
@@ -103,7 +106,7 @@ def check_environment() -> dict:
     with NCmapssDataLoader() as loader:
         features, _ = loader.load_window(train_windows[0])
 
-    assert features.shape == (256, 18)
+    assert features.shape == (WINDOW_SIZE, 18)
 
     return {
         "dataset": str(DATA_PATH),
@@ -152,7 +155,7 @@ def check_gpu() -> dict:
         dropout=0.01,
     ).to(device)
 
-    features = torch.randn(64, input_channels, 256)
+    features = torch.randn(64, input_channels, WINDOW_SIZE)
     targets = torch.rand(64) * 80
 
     loader = DataLoader(
@@ -255,7 +258,12 @@ def train_remote_fold(fold_number: int) -> str:
         experiment_name = f"validation_only_{experiment_name}"
 
     output_root = Path(REMOTE_PACKAGE) / "outputs"
-    experiment_dir = output_root / "tcn/window_256_stride_256" / experiment_name
+    experiment_dir = (
+        output_root
+        / "tcn"
+        / f"window_{train_tcn.WINDOW_SIZE}_stride_{train_tcn.STRIDE}"
+        / experiment_name
+    )
     required_files = (
         ("preprocessing.joblib", "execution_environment.json")
         if validate_only else RESULT_FILES
@@ -321,6 +329,8 @@ def train_remote_fold(fold_number: int) -> str:
                 preprocessing["standard_scaler"].n_features_in_
             ),
             "feature_names": preprocessing["feature_names"],
+            "window_size": train_tcn.WINDOW_SIZE,
+            "stride": train_tcn.STRIDE,
         }
         (run_dir / "execution_environment.json").write_text(
             json.dumps(environment, indent=2),
