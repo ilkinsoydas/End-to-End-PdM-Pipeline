@@ -84,7 +84,7 @@ def check_environment() -> dict:
     )
 
     assert DATA_PATH.is_file()
-    assert WINDOW_SIZE == 64 and STRIDE == 64
+    assert window_directory == f"window_{WINDOW_SIZE}_stride_{STRIDE}"
 
     windows = load_window_metadata()
     train_windows, validation_windows = split_windows_by_fold(
@@ -136,6 +136,7 @@ def check_gpu() -> dict:
 
     from n_cmapss.models.tcn_model import TCNRegressor
     from n_cmapss.models.train_tcn import (
+        build_model_config,
         evaluate,
         get_device,
         train_one_epoch,
@@ -148,12 +149,7 @@ def check_gpu() -> dict:
     assert device.type == "cuda", "CUDA cihazı seçilemedi."
     input_channels = 32 if INCLUDE_RAW_SENSORS else 18
 
-    model = TCNRegressor(
-        input_channels=input_channels,
-        channels=(32, 32, 64, 64, 64, 64, 64),
-        kernel_size=3,
-        dropout=0.01,
-    ).to(device)
+    model = TCNRegressor(**build_model_config(input_channels)).to(device)
 
     features = torch.randn(64, input_channels, WINDOW_SIZE)
     targets = torch.rand(64) * 80
@@ -226,58 +222,14 @@ def train_remote_fold(fold_number: int) -> str:
     if not validate_only:
         assert train_tcn.get_device().type == "cuda"
 
-    if use_hbn and use_ocn:
-        experiment_name = (
-            f"seed_42_ocn_degree_2_alpha_1_hbn_initial_flights_"
-            f"{train_tcn.INITIAL_FLIGHTS}"
-        )
-    elif use_hbn:
-        experiment_name = (
-            f"seed_42_hbn_initial_flights_{train_tcn.INITIAL_FLIGHTS}"
-        )
-    elif use_ocn:
-        experiment_name = "seed_42_ocn_degree_2_alpha_1"
-    else:
-        experiment_name = "lr_0p001"
-        
-    if train_tcn.USE_ASYMMETRIC_LOSS:
-        experiment_name += (
-            f"_asym_mse_rul_le_{train_tcn.CRITICAL_RUL_THRESHOLD:g}"
-            f"_under_{train_tcn.CRITICAL_UNDERESTIMATION_WEIGHT:g}"
-            f"_over_{train_tcn.CRITICAL_OVERESTIMATION_WEIGHT:g}"
-        )
-    elif train_tcn.USE_WEIGHTED_MSE:
-        experiment_name += (
-            f"_wmse_rul_le_{train_tcn.CRITICAL_RUL_THRESHOLD:g}"
-            f"_weight_{train_tcn.CRITICAL_RUL_WEIGHT:g}"
-        )
-    if train_tcn.INCLUDE_RAW_SENSORS:
-        experiment_name += "_raw_residual_32ch"
-
-    if validate_only:
-        experiment_name = f"validation_only_{experiment_name}"
-
     output_root = Path(REMOTE_PACKAGE) / "outputs"
-    experiment_dir = (
-        output_root
-        / "tcn"
-        / f"window_{train_tcn.WINDOW_SIZE}_stride_{train_tcn.STRIDE}"
-        / experiment_name
-    )
     required_files = (
         ("preprocessing.joblib", "execution_environment.json")
         if validate_only else RESULT_FILES
     )
-    previous_runs = set(experiment_dir.glob(f"fold_{fold_number}_*"))
 
     try:
-        train_tcn.train_fold(fold_number)
-
-        new_runs = set(experiment_dir.glob(f"fold_{fold_number}_*")) - previous_runs
-        if len(new_runs) != 1:
-            raise RuntimeError("Yeni fold sonuç klasörü belirlenemedi.")
-        run_dir = new_runs.pop()
-
+        run_dir = train_tcn.train_fold(fold_number)
         preprocessing = joblib.load(run_dir / "preprocessing.joblib")
         reference_model = preprocessing["reference_model"]
         environment = {
@@ -305,6 +257,7 @@ def train_remote_fold(fold_number: int) -> str:
                 if reference_model is not None else None
             ),
             "seed": 42,
+            "use_temporal_attention": train_tcn.USE_TEMPORAL_ATTENTION,
             "training_loss": (
                 "asymmetric_mse" if train_tcn.USE_ASYMMETRIC_LOSS
                 else "weighted_mse" if train_tcn.USE_WEIGHTED_MSE

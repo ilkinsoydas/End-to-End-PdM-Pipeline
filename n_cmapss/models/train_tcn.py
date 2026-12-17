@@ -42,6 +42,7 @@ CRITICAL_UNDERESTIMATION_WEIGHT = 2.0
 CRITICAL_OVERESTIMATION_WEIGHT = 4.0
 
 INCLUDE_RAW_SENSORS = False
+USE_TEMPORAL_ATTENTION = True
 
 
 def get_device() -> torch.device:
@@ -321,7 +322,17 @@ def save_validation_results(model, loader, fold_number, output_dir, device, stan
     print(f"Fold {fold_number} | Validation MAE: {mae:.4f} | RMSE: {rmse:.4f}")
 
 
-def train_fold(fold_number: int) -> None:
+def build_model_config(input_channels: int) -> dict:
+    return {
+        "input_channels": input_channels,
+        "channels": (32, 32, 64, 64, 64, 64, 64),
+        "kernel_size": 3,
+        "dropout": 0.01,
+        "use_temporal_attention": USE_TEMPORAL_ATTENTION,
+    }
+
+
+def train_fold(fold_number: int) -> Path:
     torch.manual_seed(42)
     
     device = get_device()
@@ -332,12 +343,7 @@ def train_fold(fold_number: int) -> None:
     validate_preprocessing(fold_number, scaler)
 
     learning_rate = 1e-3
-    model_config = {
-        "input_channels": len(feature_names),
-        "channels": (32, 32, 64, 64, 64, 64, 64),
-        "kernel_size": 3,
-        "dropout": 0.01,
-    }
+    model_config = build_model_config(len(feature_names))
     model = TCNRegressor(**model_config).to(device)
     
     criterion = nn.MSELoss()
@@ -383,6 +389,9 @@ def train_fold(fold_number: int) -> None:
         )
     if INCLUDE_RAW_SENSORS:
         experiment_name += "_raw_residual_32ch"
+
+    if USE_TEMPORAL_ATTENTION:
+        experiment_name += "_temporal_attention"
 
     if VALIDATE_ONLY:
         experiment_name = f"validation_only_{experiment_name}"
@@ -466,7 +475,7 @@ def train_fold(fold_number: int) -> None:
             f"Fold {fold_number}: kaydetme–yükleme kontrolü geçti. "
             "Eğitim çalıştırılmadı."
         )
-        return
+        return output_dir
 
     print("Device:", device)
     print("Prediction window:", len(train_loader.dataset))
@@ -585,6 +594,7 @@ def train_fold(fold_number: int) -> None:
     )
     save_validation_results(model, validation_loader, fold_number, output_dir, device, standardizer=scaler)
     print("Results:", output_dir)
+    return output_dir
     
 def main() -> None:
     for fold_number in range(1, 7):
