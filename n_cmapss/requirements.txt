@@ -1,4 +1,4 @@
-# Python >=3.11; doğrulanan yerel ortam: Python 3.14.0.
+# Python >=3.11; LSTM için doğrulanan yerel ortam Python 3.13.7.
 # Bunlar uyumluluk aralıklarıdır; bağımlılık kilit dosyası değildir.
 numpy>=2.1,<3
 pandas>=2.2,<4
@@ -9,3 +9,13 @@ ipython>=8.27,<10
 ipykernel>=6.29,<8
 nbformat>=5.10,<6
 nbclient>=0.10,<1
+
+# LSTM, sensör analizi ve Excel raporları (yerel .venv sürümleri)
+tensorflow==2.21.0
+scikit-learn==1.9.1
+scipy==1.18.1
+openpyxl==3.1.5
+Pillow==13.0.0
+
+# src/exploratory_data_analysis.py için, yerel ortamda sürüm doğrulanmadı.
+seaborn
