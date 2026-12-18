@@ -41,6 +41,8 @@ class DLSequenceConfig:
     use_healthy_baseline_normalization: bool = False
     initial_flights: int = 3
     include_raw_sensors: bool = False
+    include_t50_minus_t48: bool = False
+    include_t30_minus_t24: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.fold_number <= 6:
@@ -53,6 +55,13 @@ class DLSequenceConfig:
             raise ValueError("initial_flights must be positive.")
 
 
+def append_difference(features: np.ndarray, left: int, right: int) -> np.ndarray:
+    return np.concatenate(
+        (features, features[..., left:left + 1] - features[..., right:right + 1]),
+        axis=-1,
+    )
+
+
 @dataclass(frozen=True)
 class FeatureStandardizer:
     scaler: StandardScaler
@@ -60,6 +69,8 @@ class FeatureStandardizer:
     healthy_references: dict[int, np.ndarray] = field(default_factory=dict)
     calibration_end_cycles: dict[int, int] = field(default_factory=dict)
     include_raw_sensors: bool = False
+    include_t50_minus_t48: bool = False
+    include_t30_minus_t24: bool = False
 
     @classmethod
     def fit(
@@ -70,6 +81,8 @@ class FeatureStandardizer:
         healthy_references: dict[int, np.ndarray] | None = None,
         calibration_end_cycles: dict[int, int] | None = None,
         include_raw_sensors: bool = False,
+        include_t50_minus_t48: bool = False,
+        include_t30_minus_t24: bool = False,
     ) -> "FeatureStandardizer":
         if not windows:
             raise ValueError("Training windows cannot be empty.")
@@ -99,6 +112,11 @@ class FeatureStandardizer:
                         calibration_end_cycles,
                     )
 
+                if include_t50_minus_t48:
+                    features = append_difference(features, 7, 6)
+                if include_t30_minus_t24:
+                    features = append_difference(features, 5, 4)
+
                 if include_raw_sensors:
                     features = np.concatenate(
                         (raw_features, features[..., 4:]),
@@ -120,6 +138,8 @@ class FeatureStandardizer:
             healthy_references=healthy_references,
             calibration_end_cycles=calibration_end_cycles,
             include_raw_sensors=include_raw_sensors,
+            include_t50_minus_t48=include_t50_minus_t48,
+            include_t30_minus_t24=include_t30_minus_t24,
         )
 
     def transform(
@@ -161,6 +181,11 @@ class FeatureStandardizer:
                 self.calibration_end_cycles,
             )
         features = features.reshape(original_shape)
+
+        if self.include_t50_minus_t48:
+            features = append_difference(features, 7, 6)
+        if self.include_t30_minus_t24:
+            features = append_difference(features, 5, 4)
 
         if self.include_raw_sensors:
             features = np.concatenate(
@@ -235,6 +260,8 @@ def prepare_fold(
         healthy_references=healthy_references,
         calibration_end_cycles=calibration_end_cycles,
         include_raw_sensors=config.include_raw_sensors,
+        include_t50_minus_t48=config.include_t50_minus_t48,
+        include_t30_minus_t24=config.include_t30_minus_t24,
     )
 
     return train_windows, validation_windows, scaler
@@ -282,10 +309,10 @@ def create_tensor_dataset(
     if (
         sequences.ndim != 3
         or sequences.shape[1] != WINDOW_SIZE
-        or sequences.shape[2] not in (18, 32)
+        or sequences.shape[2] not in (18, 19, 20, 32, 33, 34)
     ):
         raise ValueError(
-            f"Expected shape (N, {WINDOW_SIZE}, 18 or 32), "
+            f"Expected shape (N, {WINDOW_SIZE}, 18-20 or 32-34), "
             f"found {sequences.shape}."
         )
 
@@ -362,6 +389,10 @@ def build_dl_loaders(
             *(f"raw_{name}" for name in feature_names[4:]),
             *(f"residual_{name}" for name in feature_names[4:]),
         ]
+    if config.include_t50_minus_t48:
+        feature_names = [*feature_names, "residual_T50_minus_T48"]
+    if config.include_t30_minus_t24:
+        feature_names = [*feature_names, "residual_T30_minus_T24"]
 
     return train_loader, validation_loader, scaler, feature_names
 

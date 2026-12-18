@@ -12,8 +12,10 @@ from n_cmapss.preprocessing.data_loader import load_window_metadata, split_windo
 import math
 import csv
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime
+from typing import Literal
 from n_cmapss.preprocessing.config import WINDOW_SIZE, STRIDE, DATA_PATH
 import h5py
 import numpy as np
@@ -28,21 +30,65 @@ from n_cmapss.preprocessing.inspect_data import decode_column_names
 import joblib
 import sklearn
 
-USE_OPERATING_CONDITION_NORMALIZATION = True
-USE_HEALTHY_BASELINE_NORMALIZATION = True
-INITIAL_FLIGHTS = 2
-VALIDATE_ONLY = False
+@dataclass(frozen=True)
+class ExperimentConfig:
+    seed: int = 42
+    pooling: Literal["last", "mean", "attention"] = "last"
+    include_raw_sensors: bool = False
+    include_t50_minus_t48: bool = False
+    include_t30_minus_t24: bool = False
+    loss_type: Literal["mse", "weighted_mse", "asymmetric_mse"] = "weighted_mse"
+    critical_rul_threshold: float = 20.0
+    critical_rul_weight: float = 2.0
+    critical_underestimation_weight: float = 2.0
+    critical_overestimation_weight: float = 4.0
+    use_ocn: bool = True
+    use_hbn: bool = True
+    initial_flights: int = 2
+    validate_only: bool = False
 
-USE_WEIGHTED_MSE = True
-CRITICAL_RUL_THRESHOLD = 20.0
-CRITICAL_RUL_WEIGHT = 2.0
+    def __post_init__(self) -> None:
+        if self.loss_type not in ("mse", "weighted_mse", "asymmetric_mse"):
+            raise ValueError(f"Unknown loss_type: {self.loss_type}")
 
-USE_ASYMMETRIC_LOSS = False
-CRITICAL_UNDERESTIMATION_WEIGHT = 2.0
-CRITICAL_OVERESTIMATION_WEIGHT = 4.0
 
-INCLUDE_RAW_SENSORS = False
-USE_TEMPORAL_ATTENTION = True
+WMSE_W2 = {
+    "use_ocn": True,
+    "use_hbn": True,
+    "initial_flights": 2,
+    "loss_type": "weighted_mse",
+    "critical_rul_weight": 2.0,
+    "include_raw_sensors": False,
+    "pooling": "last",
+}
+
+SETUPS = {
+    "wmse_w2": WMSE_W2,
+    "raw32": {**WMSE_W2, "include_raw_sensors": True},
+    "attention": {**WMSE_W2, "pooling": "attention"},
+    "mean_pool": {**WMSE_W2, "pooling": "mean"},
+    "mean_pool_t50_t48": {
+        **WMSE_W2,
+        "pooling": "mean",
+        "include_t50_minus_t48": True,
+    },
+    "mean_pool_t30_t24": {
+        **WMSE_W2,
+        "pooling": "mean",
+        "include_t30_minus_t24": True,
+    },
+    "asym": {
+        **WMSE_W2,
+        "loss_type": "asymmetric_mse",
+        "critical_underestimation_weight": 2.0,
+        "critical_overestimation_weight": 4.0,
+    },
+}
+DEFAULT_SETUP = "wmse_w2"
+
+
+def build_config(setup_name: str, seed: int = 42) -> ExperimentConfig:
+    return ExperimentConfig(seed=seed, **SETUPS[setup_name])
 
 
 def get_device() -> torch.device:
@@ -52,23 +98,24 @@ def get_device() -> torch.device:
         return torch.device("mps")
     return torch.device("cpu")
 
-def prepare_data(fold_number: int):
-    config = DLSequenceConfig(
+def prepare_data(fold_number: int, config: ExperimentConfig):
+    sequence_config = DLSequenceConfig(
         fold_number=fold_number,
         batch_size=64,
-        random_seed=42,
-        use_operating_condition_normalization=(USE_OPERATING_CONDITION_NORMALIZATION),
-        use_healthy_baseline_normalization=(
-            USE_HEALTHY_BASELINE_NORMALIZATION
-        ),
-        initial_flights=INITIAL_FLIGHTS,
-        include_raw_sensors=INCLUDE_RAW_SENSORS,
+        random_seed=config.seed,
+        use_operating_condition_normalization=config.use_ocn,
+        use_healthy_baseline_normalization=config.use_hbn,
+        initial_flights=config.initial_flights,
+        include_raw_sensors=config.include_raw_sensors,
+        include_t50_minus_t48=config.include_t50_minus_t48,
+        include_t30_minus_t24=config.include_t30_minus_t24,
     )
-    return build_dl_loaders(config)
+    return build_dl_loaders(sequence_config)
 
 def validate_preprocessing(
     fold_number: int,
     standardizer: FeatureStandardizer,
+    config: ExperimentConfig,
 ) -> None:
     train_windows, validation_windows = split_windows_by_fold(
         load_window_metadata(),
@@ -85,13 +132,9 @@ def validate_preprocessing(
     reference_model = standardizer.reference_model
     healthy_references = standardizer.healthy_references
 
-    assert (reference_model is not None) == (
-        USE_OPERATING_CONDITION_NORMALIZATION
-    )
+    assert (reference_model is not None) == config.use_ocn
 
-    assert bool(healthy_references) == (
-        USE_HEALTHY_BASELINE_NORMALIZATION
-    )
+    assert bool(healthy_references) == config.use_hbn
 
     if reference_model is not None:
         healthy_windows = select_healthy_windows(train_windows)
@@ -135,8 +178,12 @@ def validate_preprocessing(
         len(train_windows) * WINDOW_SIZE
     )
     
-    assert standardizer.include_raw_sensors == INCLUDE_RAW_SENSORS
-    input_channels = 32 if INCLUDE_RAW_SENSORS else 18
+    assert standardizer.include_raw_sensors == config.include_raw_sensors
+    assert standardizer.include_t50_minus_t48 == config.include_t50_minus_t48
+    assert standardizer.include_t30_minus_t24 == config.include_t30_minus_t24
+    input_channels = (
+        32 if config.include_raw_sensors else 18
+    ) + config.include_t50_minus_t48 + config.include_t30_minus_t24
     assert standardizer.scaler.n_features_in_ == input_channels
 
     with NCmapssDataLoader() as loader:
@@ -151,6 +198,16 @@ def validate_preprocessing(
 
             if healthy_references:
                 samples[:, 4:] -= healthy_references[window.unit]
+
+            if standardizer.include_t50_minus_t48:
+                samples = np.column_stack(
+                    (samples, samples[:, 7] - samples[:, 6])
+                )
+
+            if standardizer.include_t30_minus_t24:
+                samples = np.column_stack(
+                    (samples, samples[:, 5] - samples[:, 4])
+                )
 
             if standardizer.include_raw_sensors:
                 samples = np.concatenate(
@@ -186,6 +243,7 @@ def train_one_epoch(
     optimizer: torch.optim.Optimizer,
     criterion: nn.Module,
     device: torch.device,
+    config: ExperimentConfig,
 ) -> float:
     model.train()
     
@@ -199,24 +257,24 @@ def train_one_epoch(
         optimizer.zero_grad(set_to_none=True)
         
         predictions = model(features)
-        if USE_ASYMMETRIC_LOSS:
+        if config.loss_type == "asymmetric_mse":
             errors = predictions - targets
             critical_weights = torch.where(
                 errors > 0,
-                CRITICAL_OVERESTIMATION_WEIGHT,
-                CRITICAL_UNDERESTIMATION_WEIGHT,
+                config.critical_overestimation_weight,
+                config.critical_underestimation_weight,
             )
             weights = torch.where(
-                targets <= CRITICAL_RUL_THRESHOLD,
+                targets <= config.critical_rul_threshold,
                 critical_weights,
                 1.0,
             )
             loss = (weights * errors.square()).mean()
-        elif USE_WEIGHTED_MSE:
+        elif config.loss_type == "weighted_mse":
             errors = (predictions - targets).square()
             weights = torch.where(
-                targets <= CRITICAL_RUL_THRESHOLD,
-                CRITICAL_RUL_WEIGHT,
+                targets <= config.critical_rul_threshold,
+                config.critical_rul_weight,
                 1.0,
             )
             loss = (weights * errors).mean()
@@ -322,28 +380,72 @@ def save_validation_results(model, loader, fold_number, output_dir, device, stan
     print(f"Fold {fold_number} | Validation MAE: {mae:.4f} | RMSE: {rmse:.4f}")
 
 
-def build_model_config(input_channels: int) -> dict:
+def build_model_config(input_channels: int, config: ExperimentConfig) -> dict:
     return {
         "input_channels": input_channels,
         "channels": (32, 32, 64, 64, 64, 64, 64),
         "kernel_size": 3,
         "dropout": 0.01,
-        "use_temporal_attention": USE_TEMPORAL_ATTENTION,
+        "pooling": config.pooling,
     }
 
 
-def train_fold(fold_number: int) -> Path:
-    torch.manual_seed(42)
+def build_experiment_name(config: ExperimentConfig) -> str:
+    if config.use_ocn and config.use_hbn:
+        experiment_name = (
+            f"seed_{config.seed}_ocn_degree_2_alpha_1"
+            f"_hbn_initial_flights_{config.initial_flights}"
+        )
+    elif config.use_hbn:
+        experiment_name = (
+            f"seed_{config.seed}_hbn_initial_flights_{config.initial_flights}"
+        )
+    elif config.use_ocn:
+        experiment_name = f"seed_{config.seed}_ocn_degree_2_alpha_1"
+    else:
+        experiment_name = f"seed_{config.seed}_lr_0p001"
+    if config.loss_type == "asymmetric_mse":
+        experiment_name += (
+            f"_asym_mse_rul_le_{config.critical_rul_threshold:g}"
+            f"_under_{config.critical_underestimation_weight:g}"
+            f"_over_{config.critical_overestimation_weight:g}"
+        )
+    elif config.loss_type == "weighted_mse":
+        experiment_name += (
+            f"_wmse_rul_le_{config.critical_rul_threshold:g}"
+            f"_weight_{config.critical_rul_weight:g}"
+        )
+    if config.include_raw_sensors:
+        experiment_name += "_raw_residual_32ch"
+
+    if config.pooling == "attention":
+        experiment_name += "_temporal_attention"
+    elif config.pooling != "last":
+        experiment_name += f"_{config.pooling}_pooling"
+
+    if config.include_t50_minus_t48:
+        experiment_name += "_t50_minus_t48"
+    if config.include_t30_minus_t24:
+        experiment_name += "_t30_minus_t24"
+
+    if config.validate_only:
+        experiment_name = f"validation_only_{experiment_name}"
+
+    return experiment_name
+
+
+def train_fold(fold_number: int, config: ExperimentConfig) -> Path:
+    torch.manual_seed(config.seed)
     
     device = get_device()
     
     train_loader, validation_loader, scaler, feature_names = (
-        prepare_data(fold_number=fold_number)
+        prepare_data(fold_number=fold_number, config=config)
     )
-    validate_preprocessing(fold_number, scaler)
+    validate_preprocessing(fold_number, scaler, config)
 
     learning_rate = 1e-3
-    model_config = build_model_config(len(feature_names))
+    model_config = build_model_config(len(feature_names), config)
     model = TCNRegressor(**model_config).to(device)
     
     criterion = nn.MSELoss()
@@ -363,38 +465,7 @@ def train_fold(fold_number: int) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_name = f"fold_{fold_number}_{timestamp}"
     
-    if (
-        USE_OPERATING_CONDITION_NORMALIZATION
-        and USE_HEALTHY_BASELINE_NORMALIZATION
-    ):
-        experiment_name = (
-            f"seed_42_ocn_degree_2_alpha_1_hbn_initial_flights_{INITIAL_FLIGHTS}"
-        )
-    elif USE_HEALTHY_BASELINE_NORMALIZATION:
-        experiment_name = f"seed_42_hbn_initial_flights_{INITIAL_FLIGHTS}"
-    elif USE_OPERATING_CONDITION_NORMALIZATION:
-        experiment_name = "seed_42_ocn_degree_2_alpha_1"
-    else:
-        experiment_name = "lr_0p001"
-    if USE_ASYMMETRIC_LOSS:
-        experiment_name += (
-            f"_asym_mse_rul_le_{CRITICAL_RUL_THRESHOLD:g}"
-            f"_under_{CRITICAL_UNDERESTIMATION_WEIGHT:g}"
-            f"_over_{CRITICAL_OVERESTIMATION_WEIGHT:g}"
-        )
-    elif USE_WEIGHTED_MSE:
-        experiment_name += (
-            f"_wmse_rul_le_{CRITICAL_RUL_THRESHOLD:g}"
-            f"_weight_{CRITICAL_RUL_WEIGHT:g}"
-        )
-    if INCLUDE_RAW_SENSORS:
-        experiment_name += "_raw_residual_32ch"
-
-    if USE_TEMPORAL_ATTENTION:
-        experiment_name += "_temporal_attention"
-
-    if VALIDATE_ONLY:
-        experiment_name = f"validation_only_{experiment_name}"
+    experiment_name = build_experiment_name(config)
 
     output_dir = (
         Path(__file__).resolve().parents[1]
@@ -420,11 +491,13 @@ def train_fold(fold_number: int) -> Path:
             "sklearn_version": sklearn.__version__,
             "healthy_references": scaler.healthy_references,
             "calibration_end_cycles": scaler.calibration_end_cycles, 
-            "use_healthy_baseline_normalization": USE_HEALTHY_BASELINE_NORMALIZATION,
+            "use_healthy_baseline_normalization": config.use_hbn,
             "initial_flights": (
-                INITIAL_FLIGHTS if USE_HEALTHY_BASELINE_NORMALIZATION else None
+                config.initial_flights if config.use_hbn else None
             ),
             "include_raw_sensors": scaler.include_raw_sensors,
+            "include_t50_minus_t48": scaler.include_t50_minus_t48,
+            "include_t30_minus_t24": scaler.include_t30_minus_t24,
         },
         output_dir / "preprocessing.joblib",
     )
@@ -438,13 +511,15 @@ def train_fold(fold_number: int) -> Path:
     assert saved_preprocessing["window_size"] == WINDOW_SIZE
     assert saved_preprocessing["stride"] == STRIDE
     assert saved_preprocessing["use_operating_condition_normalization"] == (
-        USE_OPERATING_CONDITION_NORMALIZATION
+        config.use_ocn
     )
 
     restored_standardizer = FeatureStandardizer(
         scaler=saved_preprocessing["standard_scaler"],
         reference_model=saved_preprocessing["reference_model"],
         include_raw_sensors=saved_preprocessing.get("include_raw_sensors", False),
+        include_t50_minus_t48=saved_preprocessing.get("include_t50_minus_t48", False),
+        include_t30_minus_t24=saved_preprocessing.get("include_t30_minus_t24", False),
         healthy_references=saved_preprocessing["healthy_references"],
         calibration_end_cycles=saved_preprocessing["calibration_end_cycles"],
     )
@@ -470,7 +545,7 @@ def train_fold(fold_number: int) -> Path:
         scaler.transform(features[None, ...], [window]),
     )
 
-    if VALIDATE_ONLY:
+    if config.validate_only:
         print(
             f"Fold {fold_number}: kaydetme–yükleme kontrolü geçti. "
             "Eğitim çalıştırılmadı."
@@ -492,6 +567,7 @@ def train_fold(fold_number: int) -> Path:
             optimizer=optimizer,
             criterion=criterion,
             device=device,
+            config=config,
         )
         
         validation_mse = evaluate(
@@ -528,28 +604,28 @@ def train_fold(fold_number: int) -> Path:
                     "scaler_mean": scaler.scaler.mean_.tolist(),
                     "scaler_scale": scaler.scaler.scale_.tolist(),
                     "fold": fold_number,
-                    "seed": 42,
+                    "seed": config.seed,
                     "window_size": WINDOW_SIZE,
                     "stride": STRIDE,
                     "dataset_version": f"window_{WINDOW_SIZE}_stride_{STRIDE}",
-                    "training_loss_type": (
-                        "asymmetric_mse" if USE_ASYMMETRIC_LOSS
-                        else "weighted_mse" if USE_WEIGHTED_MSE
-                        else "mse"
-                    ),
-                    "critical_rul_threshold": CRITICAL_RUL_THRESHOLD,
+                    "training_loss_type": config.loss_type,
+                    "critical_rul_threshold": config.critical_rul_threshold,
                     "critical_rul_weight": (
-                        None if USE_ASYMMETRIC_LOSS
-                        else CRITICAL_RUL_WEIGHT if USE_WEIGHTED_MSE
+                        None if config.loss_type == "asymmetric_mse"
+                        else config.critical_rul_weight if config.loss_type == "weighted_mse"
                         else 1.0
                     ),
                     "critical_underestimation_weight": (
-                        CRITICAL_UNDERESTIMATION_WEIGHT if USE_ASYMMETRIC_LOSS else None
+                        config.critical_underestimation_weight
+                        if config.loss_type == "asymmetric_mse" else None
                     ),
                     "critical_overestimation_weight": (
-                        CRITICAL_OVERESTIMATION_WEIGHT if USE_ASYMMETRIC_LOSS else None
+                        config.critical_overestimation_weight
+                        if config.loss_type == "asymmetric_mse" else None
                     ),
                     "include_raw_sensors": scaler.include_raw_sensors,
+                    "include_t50_minus_t48": scaler.include_t50_minus_t48,
+                    "include_t30_minus_t24": scaler.include_t30_minus_t24,
                 },
                 output_dir / "best_model.pt",
             )
@@ -560,11 +636,7 @@ def train_fold(fold_number: int) -> Path:
             {
                 "epoch": epoch,
                 "train_loss": train_loss,
-                "training_loss_type": (
-                    "asymmetric_mse" if USE_ASYMMETRIC_LOSS
-                    else "weighted_mse" if USE_WEIGHTED_MSE
-                    else "mse"
-                ),
+                "training_loss_type": config.loss_type,
                 "validation_mse": validation_mse,
                 "validation_rmse": validation_mse ** 0.5,
                 "epoch_seconds": epoch_seconds,
@@ -597,9 +669,10 @@ def train_fold(fold_number: int) -> Path:
     return output_dir
     
 def main() -> None:
+    config = build_config(DEFAULT_SETUP)
     for fold_number in range(1, 7):
         print(f"\nFold {fold_number} starting..")
-        train_fold(fold_number=fold_number)
+        train_fold(fold_number=fold_number, config=config)
     
 
 if __name__ == "__main__":

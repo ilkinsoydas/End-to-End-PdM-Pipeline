@@ -1,3 +1,5 @@
+from typing import Literal
+
 import torch
 from torch import nn
 
@@ -22,11 +24,16 @@ class TCNRegressor(nn.Module):
         kernel_size: int = 3,
         dropout: float = 0.2,
         use_temporal_attention: bool = False,
+        pooling: Literal["last", "mean", "attention"] = "last",
     ) -> None:
         super().__init__()
         
         if not channels:
             raise ValueError("At least one temporal block is required.")
+        if use_temporal_attention:
+            pooling = "attention"
+        if pooling not in ("last", "mean", "attention"):
+            raise ValueError(f"Unknown pooling: {pooling}")
         
         blocks = []
         in_channels = input_channels
@@ -45,9 +52,15 @@ class TCNRegressor(nn.Module):
             
         self.backbone = nn.Sequential(*blocks)
         self.regressor = nn.Linear(channels[-1], 1)
-        self.attention = TemporalAttention(channels[-1]) if use_temporal_attention else None
+        self.attention = TemporalAttention(channels[-1]) if pooling == "attention" else None
+        self.pooling = pooling
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         features = self.backbone(inputs)
-        summary = self.attention(features) if self.attention is not None else features[:, :, -1]
+        if self.attention is not None:
+            summary = self.attention(features)
+        elif self.pooling == "mean":
+            summary = features.mean(dim=-1)
+        else:
+            summary = features[:, :, -1]
         return self.regressor(summary).squeeze(-1)

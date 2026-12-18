@@ -116,7 +116,10 @@ def check_environment() -> dict:
         "validation_units": sorted(validation_units),
         "input_shape": features.shape,
         "training_module": train_tcn.__name__,
-        "validate_only": train_tcn.VALIDATE_ONLY,
+        "validate_only": {
+            name: train_tcn.build_config(name).validate_only
+            for name in train_tcn.SETUPS
+        },
     }
 
 
@@ -136,20 +139,24 @@ def check_gpu() -> dict:
 
     from n_cmapss.models.tcn_model import TCNRegressor
     from n_cmapss.models.train_tcn import (
+        DEFAULT_SETUP,
+        build_config,
         build_model_config,
         evaluate,
         get_device,
         train_one_epoch,
-        INCLUDE_RAW_SENSORS,
     )
 
-    torch.manual_seed(42)
+    config = build_config(DEFAULT_SETUP)
+    torch.manual_seed(config.seed)
 
     device = get_device()
     assert device.type == "cuda", "CUDA cihazı seçilemedi."
-    input_channels = 32 if INCLUDE_RAW_SENSORS else 18
+    input_channels = (
+        32 if config.include_raw_sensors else 18
+    ) + config.include_t50_minus_t48 + config.include_t30_minus_t24
 
-    model = TCNRegressor(**build_model_config(input_channels)).to(device)
+    model = TCNRegressor(**build_model_config(input_channels, config)).to(device)
 
     features = torch.randn(64, input_channels, WINDOW_SIZE)
     targets = torch.rand(64) * 80
@@ -164,7 +171,7 @@ def check_gpu() -> dict:
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
 
     train_loss = train_one_epoch(
-        model, loader, optimizer, criterion, device
+        model, loader, optimizer, criterion, device, config
     )
     evaluation_loss = evaluate(
         model, loader, criterion, device
@@ -204,7 +211,7 @@ def check_gpu() -> dict:
     timeout=3600,
     retries=0,
 )
-def train_remote_fold(fold_number: int) -> str:
+def train_remote_fold(setup_name: str, seed: int, fold_number: int) -> str:
     import json
     import platform
 
@@ -215,9 +222,10 @@ def train_remote_fold(fold_number: int) -> str:
     from n_cmapss.models import train_tcn
 
     assert 1 <= fold_number <= 6
-    validate_only = train_tcn.VALIDATE_ONLY
-    use_hbn = train_tcn.USE_HEALTHY_BASELINE_NORMALIZATION
-    use_ocn = train_tcn.USE_OPERATING_CONDITION_NORMALIZATION
+    config = train_tcn.build_config(setup_name, seed)
+    validate_only = config.validate_only
+    use_hbn = config.use_hbn
+    use_ocn = config.use_ocn
     
     if not validate_only:
         assert train_tcn.get_device().type == "cuda"
@@ -229,7 +237,7 @@ def train_remote_fold(fold_number: int) -> str:
     )
 
     try:
-        run_dir = train_tcn.train_fold(fold_number)
+        run_dir = train_tcn.train_fold(fold_number, config)
         preprocessing = joblib.load(run_dir / "preprocessing.joblib")
         reference_model = preprocessing["reference_model"]
         environment = {
@@ -247,7 +255,7 @@ def train_remote_fold(fold_number: int) -> str:
                 else "operating_condition" if use_ocn
                 else "none"
             ),
-            "initial_flights": train_tcn.INITIAL_FLIGHTS if use_hbn else None,
+            "initial_flights": config.initial_flights if use_hbn else None,
             "degree": (
                 reference_model.named_steps["polynomial_features"].degree
                 if reference_model is not None else None
@@ -256,28 +264,28 @@ def train_remote_fold(fold_number: int) -> str:
                 reference_model.named_steps["ridge"].alpha
                 if reference_model is not None else None
             ),
-            "seed": 42,
-            "use_temporal_attention": train_tcn.USE_TEMPORAL_ATTENTION,
-            "training_loss": (
-                "asymmetric_mse" if train_tcn.USE_ASYMMETRIC_LOSS
-                else "weighted_mse" if train_tcn.USE_WEIGHTED_MSE
-                else "mse"
-            ),
-            "critical_rul_threshold": train_tcn.CRITICAL_RUL_THRESHOLD,
+            "setup": setup_name,
+            "seed": config.seed,
+            "pooling": config.pooling,
+            "use_temporal_attention": config.pooling == "attention",
+            "training_loss": config.loss_type,
+            "critical_rul_threshold": config.critical_rul_threshold,
             "critical_rul_weight": (
-                None if train_tcn.USE_ASYMMETRIC_LOSS
-                else train_tcn.CRITICAL_RUL_WEIGHT if train_tcn.USE_WEIGHTED_MSE
+                None if config.loss_type == "asymmetric_mse"
+                else config.critical_rul_weight if config.loss_type == "weighted_mse"
                 else 1.0
             ),
             "critical_underestimation_weight": (
-                train_tcn.CRITICAL_UNDERESTIMATION_WEIGHT
-                if train_tcn.USE_ASYMMETRIC_LOSS else None
+                config.critical_underestimation_weight
+                if config.loss_type == "asymmetric_mse" else None
             ),
             "critical_overestimation_weight": (
-                train_tcn.CRITICAL_OVERESTIMATION_WEIGHT
-                if train_tcn.USE_ASYMMETRIC_LOSS else None
+                config.critical_overestimation_weight
+                if config.loss_type == "asymmetric_mse" else None
             ),
             "include_raw_sensors": preprocessing.get("include_raw_sensors", False),
+            "include_t50_minus_t48": config.include_t50_minus_t48,
+            "include_t30_minus_t24": config.include_t30_minus_t24,
             "input_channels": int(
                 preprocessing["standard_scaler"].n_features_in_
             ),
@@ -295,6 +303,10 @@ def train_remote_fold(fold_number: int) -> str:
                 raise RuntimeError(f"Eksik sonuç dosyası: {filename}")
 
         run_path = run_dir.relative_to(output_root).as_posix()
+    except Exception as error:
+        raise RuntimeError(
+            f"{setup_name} seed={seed} fold={fold_number}: {error}"
+        ) from error
     finally:
         results_volume.commit()
 
@@ -336,7 +348,13 @@ def download_results(run_path: str) -> Path:
 
 
 @app.local_entrypoint()
-def main(fold: int = 0, download_run: str = ""):
+def main(
+    fold: int = 0,
+    download_run: str = "",
+    setups: str = "",
+    seeds: str = "42,123,2026,7,999",
+    max_containers: int = 6,
+):
     if not 0 <= fold <= 6:
         raise ValueError("Tüm fold'lar için 0, tek fold için 1–6 kullan.")
     if download_run and fold != 0:
@@ -345,23 +363,53 @@ def main(fold: int = 0, download_run: str = ""):
     if download_run:
         results = [download_run]
     else:
-        validate_only = check_environment.remote()["validate_only"]
+        if not setups.strip(" ,"):
+            raise ValueError("--setups zorunlu, örn. --setups wmse_w2,raw32 (seçenekler: train_tcn.SETUPS).")
+        seed_values = list(dict.fromkeys(int(seed) for seed in seeds.split(",")))
+        validate_only_by_setup = check_environment.remote()["validate_only"]
+        setup_names = list(dict.fromkeys(
+            name.strip() for name in setups.split(",") if name.strip()
+        ))
+        unknown = set(setup_names) - set(validate_only_by_setup)
+        if unknown:
+            raise ValueError(f"Bilinmeyen setup: {sorted(unknown)}")
+        validate_only = all(validate_only_by_setup[name] for name in setup_names)
 
-        remote_function = train_remote_fold
-        if not validate_only:
-            remote_function = remote_function.with_options(gpu="L4")
+        remote_function = train_remote_fold.with_options(
+            max_containers=max_containers,
+            gpu=None if validate_only else "L4",
+        )
         print(
             "Mod: CPU doğrulaması" if validate_only else "Mod: L4 eğitimi",
             flush=True,
         )
-        if fold == 0:
-            results = remote_function.map(
-                range(1, 7),
-                order_outputs=False,
-                return_exceptions=True,
-            )
-        else:
-            results = [remote_function.remote(fold)]
+        from n_cmapss.models.train_tcn import build_config, build_experiment_name
+
+        try:
+            entries = results_volume.listdir(f"tcn/{window_directory}", recursive=True)
+        except modal.exception.NotFoundError:
+            entries = []
+        completed = {
+            (parts[-3], parts[-2].split("_")[1])
+            for parts in (PurePosixPath(entry.path).parts for entry in entries)
+            if len(parts) >= 3 and parts[-1] == "metrics.csv"
+            and parts[-2].startswith("fold_")
+        }
+        folds = range(1, 7) if fold == 0 else [fold]
+        jobs = []
+        for name in setup_names:
+            for seed in seed_values:
+                experiment_name = build_experiment_name(build_config(name, seed))
+                for fold_number in folds:
+                    if (experiment_name, str(fold_number)) in completed:
+                        print(f"skip: {name} seed={seed} fold={fold_number}", flush=True)
+                    else:
+                        jobs.append((name, seed, fold_number))
+        results = remote_function.starmap(
+            jobs,
+            order_outputs=False,
+            return_exceptions=True,
+        )
 
     failures = []
     for result in results:
