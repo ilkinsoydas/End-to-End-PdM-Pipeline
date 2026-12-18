@@ -1,0 +1,19 @@
+{
+  "fold": 6,
+  "motor": 20,
+  "stride": 1024,
+  "validation_stride": 1024,
+  "train_windows": 4501,
+  "val_windows": 769,
+  "raw_samples": 4495287,
+  "coverage": 0.2563253469689477,
+  "val_hash": "ea80f20b303b49b793d283134674cacbc17914c25d1a5e5aa23585356d8b2852",
+  "target_mean": 38.10131072998047,
+  "target_std": 22.7755069732666,
+  "mae": 4.9455976486206055,
+  "rmse": 6.141815185546875,
+  "best_epoch": 10,
+  "training_seconds": 25.15070987499712,
+  "source": "Ar\u015fiv A",
+  "seed": 42
+}

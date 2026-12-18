@@ -1,3 +1,4 @@
+
 from dataclasses import dataclass, field
 from collections.abc import Sequence
 
@@ -395,6 +396,25 @@ def build_dl_loaders(
         feature_names = [*feature_names, "residual_T30_minus_T24"]
 
     return train_loader, validation_loader, scaler, feature_names
+  
+def build_sequences(windows):
+    X_sequences = []
+    y_values = []
+
+    with NCmapssDataLoader() as loader:
+        for i, window in enumerate(windows):
+            X_window, y_rul = loader.load_window(window)
+
+            X_sequences.append(X_window)
+            y_values.append(y_rul)
+
+            if (i + 1) % 500 == 0:
+                print(f"İşlenen pencere: {i + 1}/{len(windows)}")
+
+    X = np.asarray(X_sequences, dtype=np.float32)
+    y = np.asarray(y_values, dtype=np.float32)
+
+    return X, y
 
 
 if __name__ == "__main__":
@@ -410,3 +430,4 @@ if __name__ == "__main__":
     print("Validation windows:", len(validation_loader.dataset))
     print("Input shape:", features.shape)
     print("Target shape:", targets.shape)
+
