@@ -9,13 +9,27 @@ __pycache__/
 .vscode/
 
 # Machine Learning Models
-models/
 *.pkl
 *.h5
 *.joblib
+*.keras
+*.pt
+*.pth
 
 # N-CMAPSS collaboration: local environments, data and generated files
 .venv/
+venv/
+.env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+*.pyo
+/dataset/
+/backups/
+*.bak
+*.backup
+*~
 .ipynb_checkpoints/
 *.hdf5
 *.hdf
