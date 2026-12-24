@@ -6,21 +6,30 @@ import json
 
 from .config import (
     DATA_PATH,
-    INPUT_DATASETS,
+    DEV_PARTITION,
+    INPUT_GROUPS,
+    OFFICIAL_TEST_UNITS,
     OUTPUT_DIR,
+    TEST_PARTITION,
+    TEST_WINDOW_METADATA_PATH,
     WINDOW_SIZE,
     FEATURE_NAME_DATASETS,
+    dataset_name,
 )
-from .create_windows import WindowRecord
+from .create_windows import WindowRecord, require_dev_windows
 from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
 
 
 WINDOW_METADATA_PATH = OUTPUT_DIR / "window_metadata.csv"
 SPLIT_FOLDS_PATH = OUTPUT_DIR / "split_folds.json"
 
 
-def load_window_metadata() -> list[WindowRecord]:
-    with WINDOW_METADATA_PATH.open(
+def _read_window_metadata(
+    metadata_path: Path,
+    partition: str,
+) -> list[WindowRecord]:
+    with metadata_path.open(
         mode="r",
         encoding="utf-8",
         newline="",
@@ -35,16 +44,53 @@ def load_window_metadata() -> list[WindowRecord]:
                 rul=float(row["rul"]),
                 start_row=int(row["start_row"]),
                 end_row=int(row["end_row"]),
+                partition=row.get("partition", DEV_PARTITION),
             )
             for row in reader
         ]
 
+    if any(window.partition != partition for window in windows):
+        raise ValueError(
+            f"{metadata_path.name} must contain only {partition!r} windows."
+        )
+
     return windows
+
+
+def load_window_metadata() -> list[WindowRecord]:
+    """Load the development windows used for training and validation."""
+    return _read_window_metadata(WINDOW_METADATA_PATH, DEV_PARTITION)
+
+
+def load_test_windows() -> list[WindowRecord]:
+    """Load the shared official test windows (units 11, 14 and 15).
+
+    Use them only for the final evaluation. Scalers, feature selection,
+    hyperparameters and early stopping must rely on development windows.
+    """
+    if not TEST_WINDOW_METADATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Test metadata not found: {TEST_WINDOW_METADATA_PATH}. "
+            "Run: python -m n_cmapss.preprocessing.run_pipeline"
+        )
+
+    windows = _read_window_metadata(TEST_WINDOW_METADATA_PATH, TEST_PARTITION)
+    units = {window.unit for window in windows}
+
+    if units != set(OFFICIAL_TEST_UNITS):
+        raise ValueError(
+            f"Expected test units {OFFICIAL_TEST_UNITS}, found {sorted(units)}."
+        )
+
+    return windows
+
 
 def split_windows_by_fold(
     windows: list[WindowRecord],
     fold_number: int,
 ) -> tuple[list[WindowRecord], list[WindowRecord]]:
+    require_dev_windows(windows, "Cross-validation")
+
     with SPLIT_FOLDS_PATH.open(
         mode="r",
         encoding="utf-8",
@@ -119,10 +165,10 @@ class NCmapssDataLoader:
         h5_file = self._require_open_file()
 
         feature_parts = [
-            h5_file[dataset_name][
+            h5_file[dataset_name(group, window.partition)][
                 window.start_row:window.end_row
             ]
-            for dataset_name in INPUT_DATASETS
+            for group in INPUT_GROUPS
         ]
 
         features = np.concatenate(
@@ -198,8 +244,8 @@ def load_feature_names() -> list[str]:
     with h5py.File(DATA_PATH, mode="r") as h5_file:
         feature_names = [
             value.decode("utf-8")
-            for dataset_name in FEATURE_NAME_DATASETS
-            for value in h5_file[dataset_name][:]
+            for name_dataset in FEATURE_NAME_DATASETS
+            for value in h5_file[name_dataset][:]
         ]
 
     if len(feature_names) != 18:

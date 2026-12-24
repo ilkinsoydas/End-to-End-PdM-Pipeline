@@ -3,7 +3,7 @@ import h5py
 import numpy as np
 
 from n_cmapss.preprocessing.config import DATA_PATH, WINDOW_SIZE
-from n_cmapss.preprocessing.create_windows import WindowRecord
+from n_cmapss.preprocessing.create_windows import WindowRecord, require_dev_windows
 from n_cmapss.preprocessing.inspect_data import decode_column_names
 
 from sklearn.linear_model import Ridge
@@ -15,6 +15,8 @@ from n_cmapss.preprocessing.data_loader import NCmapssDataLoader
 def select_healthy_windows(
     train_windows: Sequence[WindowRecord],
 ) -> list[WindowRecord]:
+    require_dev_windows(train_windows, "Healthy window selection")
+
     healthy_windows = []
     
     with h5py.File(DATA_PATH, mode="r") as h5_file:
@@ -39,6 +41,7 @@ def fit_reference_model(
     alpha: float = 1.0,
 ) -> Pipeline:
     assert healthy_windows, "Healthy training windows cannot be empty."
+    require_dev_windows(healthy_windows, "Reference model fitting")
     
     sample_count = len(healthy_windows) * WINDOW_SIZE
     conditions = np.empty((sample_count, 4), dtype=np.float64)

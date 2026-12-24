@@ -43,7 +43,8 @@ following its training instructions.
 | Validation | Six-fold Leave-One-Engine-Out (LOEO) |
 
 The operating conditions are `alt`, `Mach`, `TRA`, and `T2`.
-Model inputs are drawn from `W_dev` and `X_s_dev`.
+Model inputs are drawn from `W_dev` and `X_s_dev` during development, and from
+`W_test` and `X_s_test` for the final evaluation.
 
 Each LOEO fold uses five engines for training and the remaining engine
 for validation. Official test engines are kept separate from development.
@@ -59,6 +60,7 @@ The shared preprocessing pipeline:
 3. Creates complete windows within individual flights.
 4. Preserves RUL labels and window identifiers.
 5. Generates engine-level fold definitions.
+6. Creates the official test windows separately from the folds.
 
 The window length is **256 samples**. Experiments include **stride=1024**
 and **stride=256** configurations. The latter produces **20,339 development
@@ -75,6 +77,117 @@ minimum, and maximum.
 
 Fair comparisons require the same window version, labels, and fold
 definitions. Learned preprocessing must be fitted on training data only.
+
+## Shared Test Set
+
+All models are evaluated on the same official test windows.
+
+| Engine | Flight class (`Fc`) | Flights | Windows |
+|---|---|---|---|
+| 11 | 3 | 59 | 2,562 |
+| 14 | 1 | 76 | 570 |
+| 15 | 2 | 67 | 1,661 |
+| **Total** | | **202** | **4,793** |
+
+The test set always uses `WINDOW_SIZE = 256` and `TEST_STRIDE = 256`.
+`TEST_STRIDE` is independent of the development `STRIDE`. Do not change it for
+an individual model, because the results would no longer be comparable.
+
+### Loading the Test Windows
+
+Run the shared pipeline once (see [Getting Started](#getting-started)). It
+writes `test_window_metadata.csv` to
+`n_cmapss/processed/window_256_stride_256/`. This file is not tracked by Git.
+Then load the windows with the same data loader used for development:
+
+```python
+from n_cmapss.preprocessing.data_loader import (
+    NCmapssDataLoader,
+    load_test_windows,
+)
+
+test_windows = load_test_windows()
+
+with NCmapssDataLoader() as loader:
+    for features, targets, records in loader.iter_batches(test_windows):
+        ...  # raw features: (batch, 256, 18), targets: RUL
+```
+
+The loader returns **raw, unscaled** values. Each window records its partition,
+so development and test windows are always read from the correct tables.
+
+### Preparing Inputs for Each Model
+
+| Model | Test input |
+|---|---|
+| Random Forest, XGBoost | The same window features used in training, e.g. `build_feature_matrix(test_windows, feature_names)` |
+| CNN, LSTM | Raw sequences, transformed with the scaler fitted during training |
+| TCN | Saved scaler and reference model, plus healthy baselines from each test engine |
+
+Always reuse the preprocessing objects saved with the trained model. Call
+`transform` on test data, never `fit` or `fit_transform`.
+
+For a TCN run that uses operating condition and healthy baseline normalization:
+
+```python
+import joblib
+
+from n_cmapss.features.dl_sequences import (
+    FeatureStandardizer,
+    load_normalized_sequences,
+)
+from n_cmapss.features.healthy_baseline_normalization import (
+    fit_healthy_baselines,
+)
+
+saved = joblib.load(run_directory / "preprocessing.joblib")
+
+# Uses only sensor values from the first flights, never RUL labels.
+references, end_cycles = fit_healthy_baselines(
+    test_windows,
+    initial_flights=saved["initial_flights"],
+    reference_model=saved["reference_model"],
+)
+standardizer = FeatureStandardizer(
+    scaler=saved["standard_scaler"],
+    reference_model=saved["reference_model"],
+    healthy_references=references,
+    calibration_end_cycles=end_cycles,
+    include_raw_sensors=saved.get("include_raw_sensors", False),
+    include_t50_minus_t48=saved.get("include_t50_minus_t48", False),
+    include_t30_minus_t24=saved.get("include_t30_minus_t24", False),
+)
+tcn_windows = [
+    window for window in test_windows
+    if window.cycle > end_cycles[window.unit]
+]
+sequences, targets = load_normalized_sequences(tcn_windows, standardizer)
+```
+
+### Preventing Data Leakage
+
+- Select features, hyperparameters, epochs, and seeds using development folds.
+- Fix the final configuration before looking at any test result.
+- Do not adjust a model after seeing its test score.
+
+Shared functions that learn from data (fold splitting, `FeatureStandardizer.fit`,
+the operating condition reference model, and RUL-based feature analysis) raise an
+error when they receive test windows. Scalers created inside individual notebooks
+are **not** covered by these checks.
+
+### Comparing Models
+
+The TCN uses the first two flights of each engine for calibration and cannot
+predict them. Compare all models on the windows that every model can predict:
+
+```python
+common_windows = [window for window in test_windows if window.cycle >= 3]
+```
+
+This leaves **4,629 windows**. Report MAE and RMSE for each engine as well as
+overall. All development engines belong to flight class 3, whereas engines 14 and
+15 fly shorter routes, so their errors may differ from validation results.
+Engine 14 contributes few windows, so an overall window average can hide its error.
 
 ## Repository Layout
 

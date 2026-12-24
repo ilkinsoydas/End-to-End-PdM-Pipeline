@@ -4,12 +4,25 @@ import h5py
 import numpy as np
 import json
 
-from .config import DATA_PATH, OUTPUT_DIR, WINDOW_SIZE
+from .config import (
+    DATA_PATH,
+    DEV_PARTITION,
+    OFFICIAL_TEST_UNITS,
+    OUTPUT_DIR,
+    TEST_PARTITION,
+    TEST_STRIDE,
+    TEST_WINDOW_METADATA_PATH,
+    WINDOW_SIZE,
+    dataset_name,
+)
 from pathlib import Path
+from .create_windows import WindowRecord, build_window_records
 from .data_loader import (
     NCmapssDataLoader,
+    load_test_windows,
     load_window_metadata,
 )
+from .discover_flights import discover_flights
 
 WINDOW_METADATA_PATH = OUTPUT_DIR / "window_metadata.csv"
 SPLIT_FOLDS_PATH = OUTPUT_DIR / "split_folds.json"
@@ -18,6 +31,7 @@ def validate_output_files() -> None:
     required_files: tuple[Path, ...] = (
         WINDOW_METADATA_PATH,
         SPLIT_FOLDS_PATH,
+        TEST_WINDOW_METADATA_PATH,
     )
 
     for file_path in required_files:
@@ -33,7 +47,9 @@ def validate_output_files() -> None:
 
         print(f"Valid output file: {file_path.name}")
         
-def validate_window_metadata() -> None:
+def validate_window_metadata(
+    metadata_path: Path = WINDOW_METADATA_PATH,
+) -> None:
     required_columns = {
         "window_id",
         "unit",
@@ -43,7 +59,7 @@ def validate_window_metadata() -> None:
         "end_row",
     }
 
-    with WINDOW_METADATA_PATH.open(
+    with metadata_path.open(
         mode="r",
         encoding="utf-8",
         newline="",
@@ -110,8 +126,14 @@ def validate_window_metadata() -> None:
     print("\nWindow metadata validation passed.")
     print(f"Windows checked: {len(rows):,}")
     
-def validate_windows_against_hdf5() -> None:
-    with WINDOW_METADATA_PATH.open(
+def validate_windows_against_hdf5(
+    metadata_path: Path = WINDOW_METADATA_PATH,
+    partition: str = DEV_PARTITION,
+) -> None:
+    identifier_dataset = dataset_name("A", partition)
+    target_dataset = dataset_name("Y", partition)
+
+    with metadata_path.open(
         mode="r",
         encoding="utf-8",
         newline="",
@@ -119,7 +141,7 @@ def validate_windows_against_hdf5() -> None:
         rows = list(csv.DictReader(csv_file))
 
     with h5py.File(DATA_PATH, mode="r") as h5_file:
-        total_rows = h5_file["A_dev"].shape[0]
+        total_rows = h5_file[identifier_dataset].shape[0]
 
         for row in rows:
             window_id = int(row["window_id"])
@@ -134,12 +156,12 @@ def validate_windows_against_hdf5() -> None:
                     f"Window {window_id} exceeds HDF5 boundaries."
                 )
 
-            identifiers = h5_file["A_dev"][
+            identifiers = h5_file[identifier_dataset][
                 start_row:end_row,
                 :2,
             ]
 
-            rul_values = h5_file["Y_dev"][
+            rul_values = h5_file[target_dataset][
                 start_row:end_row,
                 0,
             ]
@@ -229,8 +251,40 @@ def validate_split_folds() -> None:
     print(f"Development units: {sorted(dev_units)}")
     print(f"Official test units: {sorted(test_units)}")
     
-def validate_data_loader() -> None:
-    windows = load_window_metadata()
+def validate_test_set() -> None:
+    """Resmî test setinin eksiksiz ve geliştirme verisinden ayrı olduğunu doğrular."""
+    windows = load_test_windows()
+    expected_windows = build_window_records(
+        discover_flights(TEST_PARTITION),
+        stride=TEST_STRIDE,
+    )
+
+    if windows != expected_windows:
+        raise ValueError(
+            "Test metadata does not match the official HDF5 test set."
+        )
+
+    dev_units = {window.unit for window in load_window_metadata()}
+
+    if dev_units & set(OFFICIAL_TEST_UNITS):
+        raise ValueError("Test units overlap with development units.")
+
+    with SPLIT_FOLDS_PATH.open(mode="r", encoding="utf-8") as json_file:
+        split_config = json.load(json_file)
+
+    if set(split_config["official_test_units"]) != set(OFFICIAL_TEST_UNITS):
+        raise ValueError("Split configuration lists different test units.")
+
+    print("\nOfficial test set validation passed.")
+    print(f"Test windows checked: {len(windows):,}")
+
+
+def validate_data_loader(
+    windows: list[WindowRecord] | None = None,
+) -> None:
+    if windows is None:
+        windows = load_window_metadata()
+
     windows_checked = 0
 
     with NCmapssDataLoader() as loader:
@@ -279,3 +333,8 @@ if __name__ == "__main__":
     validate_windows_against_hdf5()
     validate_split_folds()
     validate_data_loader()
+
+    validate_window_metadata(TEST_WINDOW_METADATA_PATH)
+    validate_windows_against_hdf5(TEST_WINDOW_METADATA_PATH, TEST_PARTITION)
+    validate_test_set()
+    validate_data_loader(load_test_windows())
