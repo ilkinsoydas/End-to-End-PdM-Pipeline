@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
 
-from n_cmapss.preprocessing.create_windows import WindowRecord
+from n_cmapss.preprocessing.create_windows import WindowRecord, require_dev_windows
 from n_cmapss.preprocessing.config import WINDOW_SIZE
 
 from n_cmapss.features.operating_condition_normalization import (
@@ -87,6 +87,8 @@ class FeatureStandardizer:
     ) -> "FeatureStandardizer":
         if not windows:
             raise ValueError("Training windows cannot be empty.")
+
+        require_dev_windows(windows, "Scaler fitting")
 
         healthy_references = healthy_references or {}
         calibration_end_cycles = calibration_end_cycles or {}

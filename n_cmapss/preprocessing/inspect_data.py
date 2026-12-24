@@ -2,11 +2,16 @@ import h5py
 
 from .config import (
     DATA_PATH,
-    INPUT_DATASETS,
+    DEV_PARTITION,
+    INPUT_GROUPS,
     OUTPUT_DIR,
-    REQUIRED_DATASETS,
+    REQUIRED_GROUPS,
     STRIDE,
+    TEST_PARTITION,
+    TEST_STRIDE,
+    TEST_WINDOW_METADATA_PATH,
     WINDOW_SIZE,
+    dataset_name,
 )
 
 
@@ -15,6 +20,7 @@ def validate_paths() -> None:
         raise FileNotFoundError(f"Data file not found: {DATA_PATH}")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    TEST_WINDOW_METADATA_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
 def decode_column_names(h5_file: h5py.File, dataset_name: str) -> list[str]:
@@ -41,39 +47,54 @@ def inspect_dataset() -> None:
         print(f"Model features ({len(feature_columns)}): {feature_columns}")
 
 
-def validate_dataset_structure() -> None:
-    with h5py.File(DATA_PATH, mode="r") as h5_file:
-        missing_datasets = [
-            name for name in REQUIRED_DATASETS if name not in h5_file
-        ]
+def _validate_partition(h5_file: h5py.File, partition: str) -> int:
+    required_datasets = [
+        dataset_name(group, partition) for group in REQUIRED_GROUPS
+    ]
+    missing_datasets = [
+        name for name in required_datasets if name not in h5_file
+    ]
 
-        if missing_datasets:
-            raise KeyError(f"Missing HDF5 sections: {missing_datasets}")
+    if missing_datasets:
+        raise KeyError(f"Missing HDF5 sections: {missing_datasets}")
 
-        row_counts = {
-            name: h5_file[name].shape[0] for name in REQUIRED_DATASETS
-        }
+    row_counts = {
+        name: h5_file[name].shape[0] for name in required_datasets
+    }
 
-        if len(set(row_counts.values())) != 1:
-            raise ValueError(
-                f"The tables do not have the same number of rows: {row_counts}"
-            )
-
-        feature_count = sum(
-            h5_file[name].shape[1] for name in INPUT_DATASETS
+    if len(set(row_counts.values())) != 1:
+        raise ValueError(
+            f"The tables do not have the same number of rows: {row_counts}"
         )
 
-        if feature_count != 18:
-            raise ValueError(
-                "The expected number of features is 18; "
-                f"the number found is: {feature_count}"
-            )
+    feature_count = sum(
+        h5_file[dataset_name(group, partition)].shape[1]
+        for group in INPUT_GROUPS
+    )
 
-        if h5_file["Y_dev"].shape[1] != 1:
-            raise ValueError("Y_dev yalnızca bir RUL sütunu içermeli.")
+    if feature_count != 18:
+        raise ValueError(
+            "The expected number of features is 18; "
+            f"the number found is: {feature_count}"
+        )
 
-        print("\nDataset structure validation passed.")
-        print(f"Development rows: {row_counts['A_dev']:,}")
-        print(f"Input features: {feature_count}")
-        print(f"Window size: {WINDOW_SIZE}")
-        print(f"Stride: {STRIDE}")
+    target_name = dataset_name("Y", partition)
+
+    if h5_file[target_name].shape[1] != 1:
+        raise ValueError(f"{target_name} yalnızca bir RUL sütunu içermeli.")
+
+    return row_counts[target_name]
+
+
+def validate_dataset_structure() -> None:
+    with h5py.File(DATA_PATH, mode="r") as h5_file:
+        dev_rows = _validate_partition(h5_file, DEV_PARTITION)
+        test_rows = _validate_partition(h5_file, TEST_PARTITION)
+
+    print("\nDataset structure validation passed.")
+    print(f"Development rows: {dev_rows:,}")
+    print(f"Official test rows: {test_rows:,}")
+    print("Input features: 18")
+    print(f"Window size: {WINDOW_SIZE}")
+    print(f"Development stride: {STRIDE}")
+    print(f"Test stride: {TEST_STRIDE}")

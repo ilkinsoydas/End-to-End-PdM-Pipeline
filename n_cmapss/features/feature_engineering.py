@@ -278,6 +278,10 @@ def build_feature_analysis(
     data_path: Path,
 ) -> dict[str, pd.DataFrame]:
     """Build window, flight, temporal and candidate combined feature tables."""
+    # Features are ranked against RUL here, so test windows would leak labels.
+    if any(getattr(window, "partition", "dev") != "dev" for window in windows):
+        raise ValueError("Feature analysis accepts development windows only.")
+
     records = []
     with h5py.File(data_path, mode="r") as h5_file:
         for window in windows:
