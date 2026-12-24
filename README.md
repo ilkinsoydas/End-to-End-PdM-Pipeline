@@ -175,16 +175,9 @@ the operating condition reference model, and RUL-based feature analysis) raise a
 error when they receive test windows. Scalers created inside individual notebooks
 are **not** covered by these checks.
 
-### Comparing Models
+### Reporting Results
 
-The TCN uses the first two flights of each engine for calibration and cannot
-predict them. Compare all models on the windows that every model can predict:
-
-```python
-common_windows = [window for window in test_windows if window.cycle >= 3]
-```
-
-This leaves **4,629 windows**. Report MAE and RMSE for each engine as well as
+Report MAE and RMSE for each engine as well as
 overall. All development engines belong to flight class 3, whereas engines 14 and
 15 fly shorter routes, so their errors may differ from validation results.
 Engine 14 contributes few windows, so an overall window average can hide its error.
